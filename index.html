@@ -361,11 +361,12 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
 <script id="mg-code">
 "use strict";
 /* ============ Versão ============ */
-const APP_VERSAO = "2.6";
+const APP_VERSAO = "2.7";
 const ESQUEMA = 2;   // formato dos dados no banco (ver ARQUITETURA.md)
 
 /* ============ Regras fixas do método ============ */
 const LETRAS = ["A","B","C","D","E"];
+const PRIMEIRO_CONTATO = "primeiro-contato";
 const NAO_SEI = "?";                  // vai em "r" quando o aluno marca "Não sei": conta como erro, sem chute
 const INTERVALO = [1,3,7,15,30,60];   // dias até a próxima revisão em cada degrau (0..5)
 const NIVEL_SAI_CADERNO = 4;          // chegou ao degrau de 30 dias: sai do caderno de erros
@@ -535,14 +536,14 @@ function htmlAvisoBackup(){
 function registrarBackup(nome, origem){ enfileirar("config/backup", {k:"set", d:{id:"backup", em:agoraISO(), arquivo:nome, origem, aparelho:S.meta.dev}}); }
 function situacao(qid){
   const e = S.est[qid];
-  if (!e || !e.tent.length) return "nova";
+  if (!e || !e.tent.length) return contatos(qid).some(c=>c.rv===(Q(qid)?.revisao||1)) ? "vista" : "nova";
   if (dominada(e)) return "dominada";
   const u = e.tent[e.tent.length-1];
   if (!u.ok) return "errada";
   if (!u.c) return "duvida";
   return "acertada";
 }
-const SIT_NOME = {nova:"Não feita", errada:"Errada", duvida:"Na dúvida", acertada:"Acertada", dominada:"Revisão longa"};
+const SIT_NOME = {vista:"Resposta já vista", nova:"Não feita", errada:"Errada", duvida:"Na dúvida", acertada:"Acertada", dominada:"Revisão longa"};
 const vencidas = () => Object.values(S.est).filter(e => e.proxima && e.proxima <= hoje() && !e.contestada && emMissao(Q(e.qid))).sort((a,b) => a.proxima < b.proxima ? -1 : a.proxima > b.proxima ? 1 : a.nivel - b.nivel);
 
 /* ============ Plano do dia (missão) ============ */
@@ -1010,14 +1011,21 @@ function responder(certeza){
   const s = S.sessao; if (!s || s.fase !== "pergunta" || !s.sel) return;
   if (!itemAtualDisponivel()){ proxima(); return; }
   const q = Q(s.atual); const item = s.itens[s.i];
-  const naoSei = s.sel === NAO_SEI;   // "Não sei": erro honesto, sem certeza, com o motivo "não sabia" já marcado
-  if (naoSei) certeza = false;
-  const ok = !naoSei && s.sel === q.correta;
-  const seg = Math.min(600, Math.round((Date.now() - s.t0)/1000));
-  const e = registrarTentativa(q.id, s.sel, ok, certeza, seg, s.modo === "missao" ? "m:" + s.data : "t");
-  if (naoSei) definirMotivo(q.id, "nao-sabia");
-  s.fase = "resposta"; s.ult = {ok, certeza, alt:s.sel, proxima:e.proxima, nivel:e.nivel};
-  s.res.push({q:q.id, ok, certeza, rev: item ? item.rev : false});
+  if (s.sel === PRIMEIRO_CONTATO){
+    primeiroContato(q,s);
+    s.ult = {contato:true,alt:s.sel};
+    s.res.push({q:q.id,contato:true});
+  } else {
+    const semResposta = s.sel === NAO_SEI;
+    if (semResposta) certeza = false;
+    const ok = !semResposta && s.sel === q.correta;
+    const seg = Math.min(600, Math.round((Date.now()-s.t0)/1000));
+    registrarTentativa(q.id,s.sel,ok,certeza,seg,s.modo==='missao'?'m:'+s.data:'t');
+    if (semResposta) definirMotivo(q.id,'nao-sabia');
+    s.ult = {ok,certeza,alt:s.sel};
+    s.res.push({q:q.id,ok,certeza,rev:item?.rev});
+  }
+  s.fase = "resposta";
   if (s.modo === "missao"){ const d = planoDoDia(s.data); if (d){ s.itens = d.itens; s.i = Math.max(0, s.itens.findIndex(x => x.q === q.id)); } }
   else if (item) item.feito = true;
   renderPlayer();
@@ -1072,6 +1080,38 @@ function htmlArtigo(lei, art, buscar, semRotulo){
   }).join("");
 }
 
+function primeiroContato(q, s){
+  const em=agoraISO(), id='contato-'+crypto.randomUUID();
+  enfileirar('config/'+id,{k:'set',d:{id,em,qid:q.id,rv:q.revisao||1,
+    respostaVista:true,contexto:s.modo==='missao'?'m:'+s.data:'t'}});
+  indexarContatos();
+}
+function htmlBase(q){
+  const partes=requisitosQuestao(q);
+  if (!partes.length) return `<p class="small">Vínculo ao recorte aguardando conferência.</p><button class="btn btn-o" data-act="base-questao">Abrir roteiro</button>`;
+  return partes.map(id=>{
+    const p=recortes.get(id);
+    return `<button class="btn btn-o" data-act="base-questao" data-parte="${p.id}">${esc(p.unidade+' · '+p.titulo)}</button>`;
+  }).join('');
+}
+function htmlCorrecao(q, u){
+  const e=S.est[q.id], semResposta=u.alt===NAO_SEI;
+  const titulo=u.contato?'Primeiro contato':u.ok?(u.certeza?'Certo':'Certo, na dúvida'):semResposta?'Não consegui responder':'Errado';
+  const motivos=!u.contato && !u.ok ? `<div class="stack"><span class="label">O que dificultou a resposta?</span><div class="motivos">${MOTIVOS.filter(m=>m.id!=='conta'||q.materia.startsWith('Racioc')).map(m=>`<button class="fchip" data-act="motivo" data-m="${m.id}" aria-pressed="${e.motivo===m.id}">${m.t}</button>`).join('')}</div></div>` : '';
+  let agenda='A prática automática aguarda estudo e conferência do vínculo.';
+  if (u.contato) agenda='Resposta vista. Você pode liberar a questão no recorte depois de estudar a base.';
+  else if (e?.contestada) agenda='Questão contestada. A revisão aguarda conferência.';
+  else if (emMissao(q)) agenda=`Volta para revisão ${quandoVolta(e.proxima)} (${fmtDia(e.proxima)}).`;
+  const comentarios=LETRAS.filter(l=>q.comentarios?.[l]);
+  const fundamento=htmlFundamento(q);
+  return `<div class="fb ${u.contato||semResposta?'fb-ns':u.ok?'fb-ok':'fb-bad'}"><h3>${titulo}</h3>
+    <p><b>Alternativa correta · ${esc(q.correta)}</b></p><p>${esc(q.explicacao)}</p>${motivos}<p class="small muted">${agenda}</p></div>
+    <details class="card sec"><summary>Comparar alternativas</summary>${comentarios.length?comentarios.map(l=>`<p><b>${l}</b> · ${esc(q.comentarios[l])}</p>`).join(''):'<p>Esta questão tem apenas o comentário geral acima.</p>'}</details>
+    ${fundamento?`<details class="card sec"><summary>Fundamento e fonte</summary>${fundamento}</details>`:''}
+    <section class="card sec"><b>Preciso entender a base</b><div class="stack">${htmlBase(q)}</div></section>
+    ${htmlParecer(q)}${htmlContestar(q,e)}<p class="small muted">${esc(q.origem||'')} · ${esc(q.id)}</p>`;
+}
+
 function renderPlayer(manterScroll){
   const s = S.sessao; const P = $("#player"); if (!s) return;
   const corpoAntes = document.querySelector(".p-corpo"); const scroll = corpoAntes ? corpoAntes.scrollTop : 0;
@@ -1095,32 +1135,21 @@ function renderPlayer(manterScroll){
     if (respondida) r = L === q.correta ? "certa" : (L === s.ult.alt ? "errada" : "neutra");
     return `<button class="alt" data-act="sel" data-l="${L}" aria-pressed="${s.sel === L}" ${respondida ? `disabled data-r="${r}"` : ""}><b>${L}</b><span>${esc(q.alternativas[L])}</span></button>`;
   }).join("");
-  // "Não sei" fica junto das alternativas: marca, confirma no rodapé e conta como erro (volta amanhã), sem chute
-  const marcouNaoSei = respondida && s.ult.alt === NAO_SEI;
-  const naoSei = respondida && !marcouNaoSei ? "" : `<button class="alt alt-ns" data-act="sel" data-l="${NAO_SEI}" aria-pressed="${s.sel === NAO_SEI}" ${respondida ? `disabled data-r="ns"` : ""}><b aria-hidden="true">?</b><span>Não sei</span></button>`;
-  let fb = "";
-  if (respondida){
-    const u = s.ult; const e = S.est[q.id];
-    const titulo = u.ok ? (u.certeza ? "Certo" : "Certo, na dúvida") : marcouNaoSei ? "Não sei" : "Errado";
-    const sub = u.ok ? "" : `A correta é a ${q.correta}.`;
-    const volta = dominada(e) ? `Revisão longa. Próxima retomada sugerida em ${INTERVALO[NIVEL_DOMINADA]} dias.` : `Volta para revisão ${quandoVolta(e.proxima)} (${fmtDia(e.proxima)}).`;
-    const motivos = !u.ok ? `<div class="stack"><span class="label">${marcouNaoSei ? "Motivo do erro" : "Por que você errou?"}</span><div class="motivos">${MOTIVOS.filter(m => m.id !== "conta" || q.materia.startsWith("Racioc")).map(m => `<button class="fchip" data-act="motivo" data-m="${m.id}" aria-pressed="${e.motivo === m.id}">${m.t}</button>`).join("")}</div></div>` : "";
-    const porQue = !u.ok && q.comentarios && q.comentarios[u.alt] ? `<p><b>Por que a ${esc(u.alt)} está errada:</b> ${esc(q.comentarios[u.alt])}</p>` : "";
-    const voltaTxt = q.extra && !q.em_missoes ? "Questão apenas no treino livre. A revisão automática pode ser ativada em Questões após conferir o conteúdo." : e.contestada ? "Em revisão: fica fora das revisões e das métricas até a conferência." : volta;
-    fb = `<div class="fb ${u.ok ? "fb-ok" : marcouNaoSei ? "fb-ns" : "fb-bad"}"><h3>${titulo}</h3>${sub ? `<p><b>${sub}</b></p>` : ""}${porQue}<p>${esc(q.explicacao)}</p>${motivos}<p class="small muted">${voltaTxt}</p></div>${htmlFundamento(q)}${htmlParecer(q)}${htmlContestar(q, e)}<p class="small muted">${esc(q.origem || "")} · ${esc(q.id)}</p>`;
-  }
+  const semAlternativa = respondida ? '' : [[NAO_SEI,'Não consegui responder'],[PRIMEIRO_CONTATO,'Ainda não estudei']].map(([valor,rotulo]) =>
+    `<button class="alt alt-ns" data-act="sel" data-l="${valor}" aria-pressed="${s.sel===valor}"><span>${rotulo}</span></button>`).join('');
+  const fb = respondida ? htmlCorrecao(q,s.ult) : '';
   const corpo = `<div class="p-corpo"><div class="p-corpo-in">
-    <div class="row" style="gap:6px">${item.rev ? `<span class="chip chip-acc">Revisão</span>` : `<span class="chip chip-navy">Nova</span>`}<span class="chip">${esc(nomeBloco(q.materia))}</span></div>
+    <div class="row" style="gap:6px">${contatos(q.id).some(c=>c.respostaVista && c.rv===(q.revisao||1)) ? `<span class="chip">Resposta já vista</span>` : item.rev ? `<span class="chip chip-acc">Revisão</span>` : `<span class="chip chip-navy">Nova</span>`}<span class="chip">${esc(nomeBloco(q.materia))}</span></div>
     <div class="small muted">${esc(ass ? ass.assunto : q.assunto)}</div>
     ${texto}
     <p class="enun">${esc(q.enunciado)}</p>
-    <div class="alts">${alts}${naoSei}</div>
+    <div class="alts">${alts}${semAlternativa}</div>
     ${fb}
   </div></div>`;
   const ultima = s.modo === "missao" ? s.itens.every(x => x.feito) : s.i + 1 >= total;
   const pe = respondida
     ? `<div class="p-pe"><div class="p-pe-in um"><button class="btn btn-p btn-full" data-act="proxima">${ultima ? "Concluir" : "Próxima"}</button></div></div>`
-    : s.sel === NAO_SEI
+    : s.sel === NAO_SEI || s.sel === PRIMEIRO_CONTATO
     ? `<div class="p-pe"><div class="p-pe-in um"><button class="btn btn-p btn-full" data-act="resp" data-c="0">Ver a resposta</button></div></div>`
     : `<div class="p-pe"><div class="p-pe-in"><button class="btn btn-s" data-act="resp" data-c="0" ${s.sel ? "" : "disabled"}>Estou na dúvida</button><button class="btn btn-p" data-act="resp" data-c="1" ${s.sel ? "" : "disabled"}>Tenho certeza</button></div></div>`;
   P.innerHTML = topo + corpo + pe;
@@ -1131,9 +1160,10 @@ function htmlFim(){
   const ehMissao = s.modo === "missao";
   const d = ehMissao ? planoDoDia(s.data) : null;
   // missão: o resumo vem do plano salvo (inclui o que foi respondido antes de uma pausa); treino: desta sessão
-  const r = ehMissao && d ? d.itens.filter(i => i.feito).map(i => ({ok:i.ok, certeza:i.c})) : s.res;
+  const resultados = ehMissao && d ? d.itens.filter(i=>i.feito) : s.res;
+  const primeiros = resultados.filter(i=>i.contato).length;
+  const r = resultados.filter(i=>!i.contato);
   const ac = r.filter(x => x.ok).length;
-  const certeza = r.filter(x => x.ok && x.certeza).length;
   const erradas = r.filter(x => !x.ok).length;
   const cumprida = ehMissao && d && d.concluida;
   let acoes = `<button class="btn btn-p btn-full" data-act="sair">Voltar ao início</button>`;
@@ -1144,9 +1174,9 @@ function htmlFim(){
     <h2>${cumprida ? "Missão cumprida" : ehMissao ? "Pausa salva" : "Treino concluído"}</h2>
     <p class="muted">${cumprida ? (d.tipo === "minima" ? "A mínima já conta como dia cumprido." : "Dia cumprido. Amanhã o app separa as revisões sozinho.") : ehMissao ? "Quando voltar, a missão continua de onde parou." : ""}</p>
     <div class="card"><div class="kpis">
-      <div class="kpi"><span class="v">${ac}/${r.length}</span><span class="k">acertos</span></div>
-      <div class="kpi"><span class="v">${certeza}</span><span class="k">com certeza</span></div>
-      <div class="kpi"><span class="v">${erradas}</span><span class="k">${erradas === 1 ? "erro registrado" : "erros registrados"}</span></div>
+      <div class="kpi"><span class="v">${r.length}</span><span class="k">respondidas</span></div>
+      <div class="kpi"><span class="v">${ac}</span><span class="k">corretas</span></div>
+      <div class="kpi"><span class="v">${primeiros}</span><span class="k">primeiros contatos</span></div>
     </div></div>
     ${erradas ? `<p class="small muted">Os erros ficam registrados no caderno. Questões importadas só entram nas missões e revisões automáticas quando você as habilita.</p>` : ""}
     <div class="stack">${acoes}</div>
@@ -1232,7 +1262,7 @@ function renderHoje(){
       <p class="small">O treino permite <b>tentar antes de ver a resposta</b>, conferir o erro e retomar depois. Esses componentes têm apoio em pesquisa. O algoritmo e os intervalos deste app não foram validados para prever aprovação. Use teoria e exemplos quando precisar.</p>
       <div><span class="chip chip-bad">Errou</span><p class="small">Volta amanhã e entra no caderno de erros.</p></div>
       <div><span class="chip chip-warn">Na dúvida</span><p class="small">Acertou mas não tinha certeza: volta em 3 dias. Acerto no chute não conta como saber.</p></div>
-      <div><span class="chip">Não sei</span><p class="small">Conta como erro e volta amanhã, com o motivo "não sabia" já marcado. Use quando não souber: um chute certo contaria como acerto na dúvida e só voltaria em 3 dias, escondendo o que falta estudar.</p></div>
+      <div><span class="chip">Não consegui responder</span><p class="small">Registra uma dificuldade após o estudo. “Ainda não estudei” registra o primeiro contato separadamente e permite consultar a base.</p></div>
       <div><span class="chip chip-ok">Com certeza</span><p class="small">Sobe um degrau. Questão nova acertada com certeza só volta em 15 dias.</p></div>
       <div class="degraus" aria-label="Degraus de revisão">${[1,3,7,15,30].map((n,i) => `<span style="height:${18 + i*9}px">${n}d</span>`).join("")}<span style="height:66px;background:var(--ok-bg);color:var(--ok)">ok</span></div>
       <p class="small muted">Passou na revisão de 30 dias: entra em revisão longa, a cada 60 dias. Esse rótulo descreve o agendamento, não domínio da matéria. Uma questão sai do caderno de erros quando chega ao degrau de 30 dias.</p>
@@ -1257,7 +1287,7 @@ function renderQuestoes(){
   const feitas = S.c.treino.filter(q => S.est[q.id] && S.est[q.id].tent.length).length;
   const blocosCom = Object.keys(CFG.blocos).filter(b => S.c.treino.some(q => blocoDe(q.materia) === b));
   const assuntosCom = [...new Set(S.c.treino.filter(q => !u.qMateria || blocoDe(q.materia) === u.qMateria).map(q => q.assunto))];
-  const sts = [["todas","Todas"],["nova","Não feitas"],["errada","Erradas"],["duvida","Na dúvida"],["acertada","Acertadas"],["dominada","Revisão longa"]];
+  const sts = [["todas","Todas"],["nova","Não feitas"],["vista","Resposta já vista"],["errada","Erradas"],["duvida","Na dúvida"],["acertada","Acertadas"],["dominada","Revisão longa"]];
   const cont = st => S.c.treino.filter(q => (!u.qMateria || blocoDe(q.materia) === u.qMateria) && (!u.qAssunto || q.assunto === u.qAssunto) && (st === "todas" || situacao(q.id) === st)).length;
   return `
   ${htmlQuestoesProprias()}
@@ -1693,6 +1723,10 @@ document.addEventListener("click", ev => {
     case "resp": responder(el.dataset.c === "1"); break;
     case "proxima": proxima(); break;
     case "motivo": marcarMotivo(el.dataset.m); break;
+    case "base-questao": {
+      const p=recortes.get(el.dataset.parte);
+      fecharSessao(); ir('roteiro'); if(p) abrirUnidade(p.unidade,p.id); break;
+    }
     case "ver-art": {
       const box = el.parentElement.querySelector(".art-inline"); const lei = S.c.leis[el.dataset.lei];
       if (box && lei){ if (box.hidden){ box.innerHTML = htmlArtigo(lei, el.dataset.art); box.hidden = false; el.textContent = "Esconder o artigo"; } else { box.hidden = true; el.textContent = "Ver o artigo inteiro"; } }
@@ -1899,7 +1933,7 @@ function requisitosQuestao(q){
 function indexarContatos(){
   S.c.contatos = new Map();
   for (const doc of Object.values(S.raw.config)){
-    if (!doc?.id?.startsWith('contato-') || !doc.qid) continue;
+    if (typeof doc?.id!=='string' || !doc.id.startsWith('contato-') || typeof doc.em!=='string' || !doc.qid) continue;
     const lista = S.c.contatos.get(doc.qid) || [];
     lista.push(doc);
     S.c.contatos.set(doc.qid, lista);
@@ -1929,7 +1963,11 @@ function questoesUnidade(id){
   return S.c.treino.filter(q=>q.extra?q.unidade===id:u.assuntos.includes(q.assunto));
 }
 function registroUnidade(id){return S.raw.config['estudo-'+id]||null;}
-function registroParte(id){ return S.raw.config['recorte-' + id]; }
+function registroParte(id){
+  const nota = S.raw.config['recorte-'+id], conclusao = S.raw.config['conclusao-'+id];
+  if (!conclusao) return nota;
+  return {...(nota && nota.em > conclusao.em ? nota : conclusao), concluidoEm:conclusao.em};
+}
 function estudado(id){ return !!registroParte(id)?.concluidoEm; }
 function unidadeCompleta(id){ return partesUnidade(id).every(p => estudado(p.id)); }
 function proximaParte(id){ return partesUnidade(id).find(p => !estudado(p.id)) || partesUnidade(id)[0]; }
@@ -2115,9 +2153,9 @@ document.addEventListener('submit',ev=>{
   if(ev.target.id!=='form-estudo')return;
   ev.preventDefault();
   const p=recortes.get(ev.target.dataset.parte); if(!p)return;
-  const id='recorte-'+p.id, em=agoraISO(), concluir=ev.submitter?.value==='concluir';
-  const concluidoEm=registroParte(p.id)?.concluidoEm || (concluir ? em : null);
-  enfileirar('config/'+id,{k:'set',d:{id,em,concluidoEm,nota:$('#nota-estudo').value.slice(0,2500),proximo:$('#proximo-estudo').value.slice(0,800)}});
+  const concluir=ev.submitter?.value==='concluir';
+  const id=(concluir?'conclusao-':'recorte-')+p.id, em=agoraISO();
+  enfileirar('config/'+id,{k:'set',d:{id,em,nota:$('#nota-estudo').value.slice(0,2500),proximo:$('#proximo-estudo').value.slice(0,800)}});
   fecharSheet();render();toast(concluir?'Estudo inicial registrado.':'Anotação salva.');
 });
 
