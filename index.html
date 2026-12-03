@@ -1127,6 +1127,7 @@ function htmlCorrecao(q, u){
   if (u.contato && !requisitosQuestao(q).length) agenda='Resposta vista. A questão aguarda conferência do conteúdo necessário.';
   else if (u.contato) agenda='Resposta vista. Você pode liberar a questão no recorte depois de estudar a base.';
   else if (e?.contestada) agenda='Questão contestada. A revisão aguarda conferência.';
+  else if (q.extra && !q.em_missoes) agenda='A participação desta questão em missões e revisões automáticas está desligada.';
   else if (emMissao(q)) agenda=`Volta para revisão ${quandoVolta(e.proxima)} (${fmtDia(e.proxima)}).`;
   const comentarios=LETRAS.filter(l=>q.comentarios?.[l]);
   const fundamento=htmlFundamento(q);
@@ -2023,19 +2024,28 @@ function indexarContatos(){
 }
 function contatos(qid){ return S.c.contatos?.get(qid) || []; }
 function contatoPendente(q){
-  const ultimo = contatos(q.id).at(-1);
-  return ultimo && S.raw.config['liberacao-'+q.id]?.contato !== ultimo.id ? ultimo : null;
+  const revisao = q.revisao || 1;
+  const ultimo = contatos(q.id).filter(c => (c.rv ?? 1) === revisao).at(-1);
+  if (!ultimo) return null;
+  const config = S.raw.config;
+  // As liberações anteriores usavam um documento por questão e já citavam o evento.
+  const liberado = config['liberacao-'+ultimo.id]?.contato === ultimo.id ||
+    config['liberacao-'+q.id]?.contato === ultimo.id;
+  return liberado ? null : ultimo;
+}
+function preparadaParaPratica(q, parteId){
+  if (!emTreino(q) || S.est[q.id]?.contestada || contatoPendente(q)) return false;
+  const partes = requisitosQuestao(q);
+  return partes.length > 0 && partes.every(estudado) && (!parteId || partes.includes(parteId));
 }
 function emMissao(q){
-  if (!emTreino(q) || (q.extra && !q.em_missoes) || S.est[q.id]?.contestada || contatoPendente(q)) return false;
-  const partes = requisitosQuestao(q);
-  return partes.length > 0 && partes.every(estudado);
+  return preparadaParaPratica(q) && (!q.extra || q.em_missoes);
 }
 function liberarContato(q){
   if (!q) return;
   const contato = contatoPendente(q), partes = requisitosQuestao(q);
   if (!contato || !partes.length || !partes.every(estudado)) return;
-  const id = 'liberacao-'+q.id;
+  const id = 'liberacao-'+contato.id;
   enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),contato:contato.id}});
 }
 
@@ -2085,7 +2095,7 @@ function linhaUnidade(id){
 function renderRoteiro(){
   const sugestao = continuarEstudo(), p = sugestao?.parte;
   const recordar = [...recortes.values()].filter(p => estudado(p.id) && registroParte(p.id).concluidoEm.slice(0,10) < hoje()
-    && !S.c.treino.some(q => emMissao(q) && requisitosQuestao(q).includes(p.id)))
+    && !S.c.treino.some(q => preparadaParaPratica(q, p.id)))
     .sort((a,b) => registroParte(b.id).concluidoEm.localeCompare(registroParte(a.id).concluidoEm))[0];
   return `<section class="card sec"><span class="label">Roteiro</span><h2>Continuar estudo</h2>
     ${p ? `<p><b>${p.unidade} · ${esc(unidadeRoteiro(p.unidade).titulo)}</b></p><p>${esc(p.titulo)}</p>
@@ -2100,7 +2110,7 @@ function abrirUnidade(id, parteId){
   const u = unidadeRoteiro(id); if (!u) return;
   const partes = partesUnidade(id), p = partes.find(p=>p.id===parteId) || proximaParte(id);
   const r = registroParte(p.id), antigo = registroUnidade(id), link = urlSegura(u.url);
-  const pratica = S.c.treino.filter(q => emMissao(q) && requisitosQuestao(q).includes(p.id));
+  const pratica = S.c.treino.filter(q => preparadaParaPratica(q, p.id));
   const pendentes = S.c.treino.filter(q => requisitosQuestao(q).includes(p.id) && pedeBase(q));
   abrirSheet(`<div class="row"><span class="label">${id} · ${esc(u.materia)}</span><button class="btn btn-s btn-sm" data-act="fechar-sheet">Fechar</button></div>
     <h2>${esc(u.titulo)}</h2><p class="small">Objetivo da unidade · ${esc(u.recorte)}</p>
@@ -2234,7 +2244,7 @@ document.addEventListener('click',ev=>{
     }
     case 'treinar-parte':{
       const parte=recortes.get(b.dataset.parte);
-      const ids=idsTreino(S.c.treino.filter(q=>emMissao(q)&&requisitosQuestao(q).includes(parte.id)));
+      const ids=idsTreino(S.c.treino.filter(q=>preparadaParaPratica(q, parte.id)));
       if(ids.length){fecharSheet();abrirSessao({modo:'treino',titulo:parte.titulo,ids});}
       break;
     }

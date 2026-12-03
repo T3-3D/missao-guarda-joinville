@@ -178,6 +178,61 @@ class Fluxo(unittest.TestCase):
           try {validarLote(JSON.stringify(lote));return false;} catch {return true;}
         }"""))
 
+    def test_primeiro_contato_so_suspende_a_revisao_registrada(self):
+        p = self.page
+        self.concluir("P01.leitura")
+        # O catálogo já tem port-01 na revisão 2. Simula o histórico da edição anterior.
+        p.evaluate("""primeiroContato({...Q('port-01'),revisao:1},{modo:'treino'})""")
+        anterior = p.evaluate("contatos('port-01')[0]")
+        p.locator('[data-act="minima"]').click()
+        self.assertIn("port-01", p.evaluate("S.sessao.itens.map(i=>i.q)"))
+        p.evaluate("fecharSessao(); primeiroContato(Q('port-01'),{modo:'treino'},false)")
+        atual = p.evaluate("contatoPendente(Q('port-01'))")
+        self.assertEqual(atual["rv"], 2)
+        # Um registro da versão antiga pode chegar de outro aparelho após o atual.
+        p.evaluate("""primeiroContato({...Q('port-01'),revisao:1},{modo:'treino'})""")
+        # Uma liberação feita por um cliente antigo continua vinculada ao evento citado.
+        p.evaluate("""() => {
+          const id='liberacao-port-01', contato=contatos('port-01').at(-1).id;
+          enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),contato}});
+        }""")
+        self.assertEqual(p.evaluate("contatoPendente(Q('port-01')).id"), atual["id"])
+        self.assertFalse(p.evaluate("emMissao(Q('port-01'))"))
+        p.evaluate("liberarContato(Q('port-01'))")
+        self.assertTrue(p.evaluate("emMissao(Q('port-01'))"))
+        self.assertIsNone(p.evaluate("contatoPendente({...Q('port-01'),revisao:1})"))
+        self.assertEqual(p.evaluate("contatos('port-01')[0]"), anterior)
+        self.assertEqual(p.evaluate("contarTentativas()"), 0)
+
+    def test_pratica_de_importada_pelo_recorte_com_missoes_desligadas(self):
+        p = self.page
+        qid = "usr-meu-lote-001"
+        p.evaluate("""() => {
+          importarLoteValidado(validarLote(JSON.stringify(exemploLote('P02'))));
+          const id='vinculo-usr-meu-lote-001';
+          enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),unidade:'P02',
+            partes:['P02.sentido','P02.referencias']}});
+        }""")
+        self.concluir("P02.sentido")
+        p.evaluate("abrirUnidade('P02','P02.sentido')")
+        botao = p.locator('[data-act="treinar-parte"]')
+        expect(botao).to_have_text("Praticar este recorte (2)")
+        self.concluir("P02.referencias")
+        p.evaluate("abrirUnidade('P02','P02.sentido')")
+        expect(botao).to_have_text("Praticar este recorte (3)")
+        botao.click()
+        self.assertIn(qid, p.evaluate("S.sessao.itens.map(i=>i.q)"))
+        p.evaluate("fecharSessao(); iniciarMissao('completa')")
+        self.assertNotIn(qid, p.evaluate("S.sessao.itens.map(i=>i.q)"))
+        p.evaluate("""id=>{
+          fecharSessao(); primeiroContato(Q(id),{modo:'treino'});
+          abrirUnidade('P02','P02.sentido');
+        }""", qid)
+        expect(botao).to_have_text("Praticar este recorte (2)")
+        botao.click()
+        self.assertNotIn(qid, p.evaluate("S.sessao.itens.map(i=>i.q)"))
+        self.assertFalse(p.evaluate("id=>Q(id).em_missoes", qid))
+
     def test_inventario_e_dois_requisitos_embutidos(self):
         p = self.page
         self.assertTrue(p.evaluate("""Object.entries(VINCULOS_CONFERIDOS).every(([id,[rv,...partes]])=>
