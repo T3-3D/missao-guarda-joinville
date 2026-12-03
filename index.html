@@ -1792,6 +1792,62 @@ const CONTEUDO_EMBUTIDO = {"indice":{"versao":"2026-11-30-roadmap-1","lotes":[{"
 /* Roadmap portátil e questões próprias. Sem migração destrutiva do histórico. */
 const ESTAGIOS_ROTEIRO = {nao_iniciado:'Não iniciado no registro',em_estudo:'Em estudo',praticando:'Praticando',retomado:'Retomado em outro dia'};
 const unidadeRoteiro = id => ROADMAP.unidades.find(u => u.id === id);
+// Catálogo editorial. As chaves são persistentes e independem da ordem da lista.
+const ORDEM_ESTUDO = 'P01 M01 J00 G01 P02 M02 C01 P03 M03 C02 G02 P04 M04 A01 I01 P05 M05 D01 V01 E01 P06 M06 D02 T01 V02 L01 Q01 T02 L02 V03 C03 A02 I02 D03 Q02'.split(' ');
+const RESERVA_ESTUDO = ['X01','X02','X03','X04'];
+const PARTES = {
+  P01: [
+    ['leitura', 'Tema e informação expressa', 'Localize uma informação no texto e mostre a passagem que justifica sua leitura.'],
+    ['inferencia', 'Inferência e finalidade', 'Diga o que você concluiu e qual passagem sustenta essa conclusão.']
+  ],
+  M01: [
+    ['operacoes', 'Ordem das operações e sinais', 'Resolva uma expressão e explique a ordem dos cálculos.'],
+    ['fracoes', 'Frações, decimais e estimativa', 'Represente uma quantidade como fração e como decimal. Confira o resultado por estimativa.']
+  ],
+  J00: [
+    ['estrutura', 'Artigo, caput, parágrafo e inciso', 'Escolha um artigo na fonte e localize suas divisões.'],
+    ['regra', 'Regra e exceção', 'Identifique a regra e procure no texto uma ressalva.'],
+    ['aplicacao', 'Sujeito, condição e consequência', 'Explique a quem a regra se aplica, em que condição e com qual consequência.']
+  ],
+  G01: [
+    ['funcao', 'Função da guarda nos arts. 1º e 2º', 'Localize no art. 2º a expressão que descreve a função da guarda.'],
+    ['principios', 'Princípios de atuação no art. 3º', 'Consulte a lista, feche o texto e recupere um dos princípios.'],
+    ['competencias', 'Proteção e competências nos arts. 4º e 5º', 'Separe a competência geral de um exemplo de competência específica na fonte.']
+  ],
+  P02: [
+    ['sentido', 'Sentido contextual', 'Substitua uma expressão por outra e confira se o trecho conserva o sentido.'],
+    ['referencias', 'Referências e retomadas', 'Identifique o termo retomado por um pronome ou expressão de lugar.'],
+    ['conectivos', 'Relações entre ideias por conectivos', 'Explique se o conectivo indica causa, oposição ou conclusão no trecho escolhido.']
+  ],
+  C01: [
+    ['principios', 'Fundamentos e objetivos nos arts. 1º a 4º', 'Localize na fonte um fundamento e um objetivo.'],
+    ['caput', 'Destinatários e direitos no caput do art. 5º', 'Leia o caput, cubra o texto e recupere os destinatários e os direitos enumerados.'],
+    ['direitos', 'Direitos individuais nos incisos do art. 5º', 'Escolha um inciso estudado e explique sua aplicação. Anote até onde chegou.']
+  ]
+};
+// Apenas vínculos conferidos pelo enunciado e pela resposta, na revisão indicada.
+// Itens ausentes ou alterados aguardam conferência, inclusive os de etiqueta única.
+const VINCULOS_CONFERIDOS = {
+  'port-01': [2, 'P01.leitura'],
+  'port-09': [1, 'P01.leitura'],
+  'port-05': [1, 'P02.sentido'],
+  'port-12': [2, 'P02.sentido'],
+  'port-02': [2, 'P02.referencias'],
+  'port-11': [1, 'P02.referencias'],
+  'port-03': [1, 'P02.conectivos'],
+  'port-04': [1, 'P02.conectivos'],
+  'l13022-01': [1, 'G01.funcao'],
+  'l13022-03': [1, 'G01.principios'],
+  'l13022-05': [2, 'G01.competencias'],
+  'cf5-01': [1, 'C01.caput']
+};
+function partesUnidade(id){
+  const u = unidadeRoteiro(id);
+  return (PARTES[id] || [['inicial', u.recorte, u.verificacao]]).map(([chave, titulo, verificar]) =>
+    ({id: id + '.' + chave, unidade:id, titulo, verificar}));
+}
+const recortes = new Map([...ORDEM_ESTUDO, ...RESERVA_ESTUDO].flatMap(id => partesUnidade(id).map(p => [p.id, p])));
+
 function urlSegura(s){ try { const u = new URL(s); return ['http:','https:'].includes(u.protocol) ? u.href : ''; } catch(e){ return ''; } }
 function textoCampo(v,nome,max=6000){ if(typeof v!=='string'||!v.trim()||v.length>max) throw new Error(`${nome}: preencha um texto de até ${max} caracteres.`); return v.trim(); }
 function normalizarQuestaoExtra(x){
