@@ -557,8 +557,15 @@ function planoDoDia(data){
   const itens = [], vistos = new Set();
   if (Array.isArray(raw.itens)) raw.itens.forEach((it, i) => { if (it && it.q && !vistos.has(it.q)){ vistos.add(it.q); itens.push({q:it.q, rev:!!it.rev, o:i}); } });
   Object.entries(raw.plano || {}).sort((a, b) => (a[1].o || 0) - (b[1].o || 0)).forEach(([q, v]) => { if (!vistos.has(q)){ vistos.add(q); itens.push({q, rev:!!v.rev, o:v.o || 0}); } });
-  const validos = itens.filter(it => Q(it.q));
-  validos.forEach(it => { const t = tentativaDoItem(it.q, data); it.feito = !!t; it.ok = t ? !!t.ok : null; it.c = t ? t.c : 0; });
+  const validos = itens.filter(it => Q(it.q)).filter(it => {
+    const t = tentativaDoItem(it.q,data);
+    const contato = contatos(it.q).find(c => c.contexto === 'm:'+data);
+    it.contato = !!contato && (!t || contato.em <= t.d);
+    it.feito = !!t || it.contato;
+    it.ok = t && !it.contato ? t.ok : null;
+    it.c = t && !it.contato ? t.c : 0;
+    return it.feito || data !== hoje() || emMissao(Q(it.q));
+  });
   return {data, tipo: raw.tipo === "completa" ? "completa" : "minima", itens: validos, concluida: validos.length > 0 && validos.every(i => i.feito), inicio: raw.inicio || null};
 }
 const diaHoje = () => planoDoDia(hoje());
@@ -937,62 +944,44 @@ function montarConteudo(p){
 async function carregarConteudo(){montarConteudo(await baixarConteudo());S.c.doCache=false;}
 
 /* ============ Missão do dia ============ */
-function distribuicao(tipo){
-  const m = CFG.missao[tipo] || CFG.missao.minima;
-  const troca = (CFG.missao.rotacao || {})[String(new Date().getDay())] || {};
-  return (m.novas || []).map(([b, n]) => [troca[b] || b, n]);
-}
-function praticadasPorAssunto(){
-  const m = {}; for (const e of Object.values(S.est)){ const q = Q(e.qid); if (q && e.tent.length) m[q.assunto] = (m[q.assunto] || 0) + 1; } return m;
-}
-function escolherNovas(dist, excluir){
-  const usados = new Set(excluir);
-  const prat = praticadasPorAssunto();
-  const semente = hoje();
-  const livres = b => S.c.treino.filter(q => emMissao(q) && !(S.est[q.id] && S.est[q.id].tent.length) && !usados.has(q.id) && blocoDe(q.materia) === b);
-  const pegar = (b, n) => {
-    const pool = livres(b); if (!pool.length || n <= 0) return [];
-    const porAss = {};
-    pool.forEach(q => (porAss[q.assunto] = porAss[q.assunto] || []).push(q));
-    const ass = Object.keys(porAss).sort((a, b2) => (PRIO[S.c.assuntos[a]?.prioridade] ?? 1) - (PRIO[S.c.assuntos[b2]?.prioridade] ?? 1) || (prat[a] || 0) - (prat[b2] || 0) || hash(semente + a) - hash(semente + b2));
-    ass.forEach(a => porAss[a].sort((x, y) => (x.dif || 2) - (y.dif || 2) || hash(semente + x.id) - hash(semente + y.id)));
-    const out = [];
-    while (out.length < n && ass.some(a => porAss[a].length)){
-      for (const a of ass){ if (out.length >= n) break; const q = porAss[a].shift(); if (q){ out.push(q); usados.add(q.id); } }
-    }
-    return out;
-  };
-  const porBloco = {}; let falta = 0;
-  for (const [b, n] of dist){ const got = pegar(b, n); porBloco[b] = (porBloco[b] || []).concat(got); falta += n - got.length; }
-  for (const b of CFG.ordem_fallback || Object.keys(CFG.blocos)){ if (falta <= 0) break; const got = pegar(b, falta); porBloco[b] = (porBloco[b] || []).concat(got); falta -= got.length; }
-  const filas = Object.values(porBloco).filter(f => f.length).sort((a, b) => b.length - a.length);
-  const out = [];
-  while (filas.some(f => f.length)) for (const f of filas){ const q = f.shift(); if (q) out.push(q.id); }
-  return out;
+function limitePratica(tipo){ return CFG.missao[tipo].novas.reduce((s,[,n]) => s+n, 0); }
+function escolherNovas(limite, excluir){
+  const usados = new Set(excluir), grupos = new Map(), semente = hoje();
+  for (const q of S.c.treino){
+    if (usados.has(q.id) || S.est[q.id]?.tent.length || !emMissao(q)) continue;
+    const parte = requisitosQuestao(q).sort((a,b) => registroParte(b).concluidoEm.localeCompare(registroParte(a).concluidoEm))[0];
+    if (!grupos.has(parte)) grupos.set(parte, []);
+    grupos.get(parte).push(q.id);
+  }
+  const chaves = [...grupos.keys()].sort((a,b) =>
+    registroParte(b).concluidoEm.localeCompare(registroParte(a).concluidoEm) || hash(semente+a)-hash(semente+b));
+  for (const fila of grupos.values()) fila.sort((a,b) => hash(semente+a)-hash(semente+b));
+  const saida = [];
+  while (chaves.length && saida.length < limite){
+    const parte = chaves.shift(), fila = grupos.get(parte);
+    saida.push(fila.shift());
+    if (fila.length) chaves.push(parte);
+  }
+  return saida;
 }
 function iniciarMissao(tipo){
-  const data = hoje(); const d = planoDoDia(data);
-  const ja = d ? d.itens.map(i => i.q) : [];
-  const revFeitas = d ? d.itens.filter(i => i.rev).length : 0;
-  const lim = (CFG.missao[tipo] || CFG.missao.minima).revisoes;
-  const rev = vencidas().map(e => e.qid).filter(id => !ja.includes(id)).slice(0, Math.max(0, lim - revFeitas));
-  let dist = distribuicao(tipo);
-  if (d){   // completar a partir do que já está no plano de hoje
-    const porBloco = {}; d.itens.filter(i => !i.rev).forEach(i => { const b = blocoDe(Q(i.q)?.materia); porBloco[b] = (porBloco[b] || 0) + 1; });
-    dist = dist.map(([b, n]) => { const tira = Math.min(n, porBloco[b] || 0); porBloco[b] = (porBloco[b] || 0) - tira; return [b, n - tira]; });
+  const data = hoje(), d = planoDoDia(data), atuais = d?.itens || [];
+  const ja = atuais.map(i => i.q);
+  const limRev = Math.max(0, CFG.missao[tipo].revisoes - atuais.filter(i=>i.rev).length);
+  const rev = vencidas().map(e=>e.qid).filter(id=>!ja.includes(id)).slice(0,limRev);
+  const novas = escolherNovas(limitePratica(tipo)-atuais.filter(i=>!i.rev).length,[...ja,...rev]);
+  const itens = [...rev.map(q=>({q,rev:true})), ...novas.map(q=>({q,rev:false}))];
+  if (!itens.length && !atuais.some(i=>!i.feito)){
+    ir('roteiro'); toast('Continue pelo roteiro. Suas próximas questões dependem dos recortes estudados.'); return;
   }
-  const novas = escolherNovas(dist, [...ja, ...rev]);
-  const itens = [...rev.map(q => ({q, rev:true})), ...novas.map(q => ({q, rev:false}))];
-  const pend = d ? d.itens.filter(i => !i.feito).length : 0;
-  if (!itens.length && !pend){ toast("Não há revisões vencidas nem questões novas agora. Você pode estudar uma unidade no Roteiro ou acrescentar um lote próprio."); render(); return; }
-  const tipoFinal = (tipo === "completa" || (d && d.tipo === "completa")) ? "completa" : "minima";
-  if (itens.length || !d || d.tipo !== tipoFinal) adicionarAoPlano(data, (!d || d.tipo !== tipoFinal) ? tipoFinal : null, itens);
-  abrirSessao({modo:"missao", data, titulo: tipoFinal === "completa" ? "Missão completa" : "Missão mínima"});
+  const tipoFinal = tipo==='completa' || d?.tipo==='completa' ? 'completa' : 'minima';
+  if (itens.length || d?.tipo !== tipoFinal) adicionarAoPlano(data,tipoFinal,itens);
+  abrirSessao({modo:'missao',data,titulo:tipoFinal==='completa'?'Missão completa':'Missão mínima'});
 }
 function maisCinco(){
   const data = hoje(); const d = planoDoDia(data); if (!d) return;
-  const novas = escolherNovas(CFG.missao.extra.novas, d.itens.map(i => i.q));
-  if (!novas.length){ toast("Você já fez todas as questões novas disponíveis."); return; }
+  const novas = escolherNovas(limitePratica("extra"), d.itens.map(i => i.q));
+  if (!novas.length){ toast("Não há outras questões compatíveis para acrescentar agora."); return; }
   adicionarAoPlano(data, null, novas.map(q => ({q, rev:false})));
   abrirSessao({modo:"missao", data, titulo:"Questões extras"});
 }
@@ -1013,8 +1002,13 @@ function fecharSessao(){
   S.sessao = null; $("#player").hidden = true; $("#player").innerHTML = ""; document.body.style.overflow = "";
   render();
 }
+function itemAtualDisponivel(){
+  const s = S.sessao;
+  return s.modo !== 'missao' || (emMissao(Q(s.atual)) && planoDoDia(s.data)?.itens.some(i=>i.q===s.atual && !i.feito));
+}
 function responder(certeza){
   const s = S.sessao; if (!s || s.fase !== "pergunta" || !s.sel) return;
+  if (!itemAtualDisponivel()){ proxima(); return; }
   const q = Q(s.atual); const item = s.itens[s.i];
   const naoSei = s.sel === NAO_SEI;   // "Não sei": erro honesto, sem certeza, com o motivo "não sabia" já marcado
   if (naoSei) certeza = false;
@@ -1034,7 +1028,7 @@ function proxima(){
   const s = S.sessao; if (!s) return;
   if (s.modo === "missao"){
     const d = planoDoDia(s.data); if (d) s.itens = d.itens;
-    const n = s.itens.findIndex(x => !x.feito);
+    const n = s.itens.findIndex(x => !x.feito && emMissao(Q(x.q)));
     if (n < 0) s.fim = true; else { s.i = n; s.atual = s.itens[n].q; }
   } else {
     s.i++;
@@ -1171,6 +1165,7 @@ function render(){
   if(!CLOUD.uid)return;
   const v = $("#view");
   document.querySelectorAll(".aba").forEach(b => b.setAttribute("aria-current", b.dataset.go === S.rota ? "page" : "false"));
+  if (S.sessao?.modo === 'missao' && !S.sessao.fim && S.sessao.fase === 'pergunta' && !itemAtualDisponivel()) proxima();
   const nE = vencidas().filter(noCaderno).length;
   const badge = $("#badge-erros"); badge.hidden = !nE; badge.textContent = nE;
   if (!S.c.mapa) return;
@@ -1195,13 +1190,13 @@ function renderHoje(){
     missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)} · ${d.tipo === "completa" ? "missão completa" : "missão mínima"}</span><h2>Missão em andamento</h2><p>${feitos} de ${d.itens.length} feitas. Continua exatamente de onde parou.</p><div class="bar" style="background:var(--navy-2)"><span class="b-acc" style="width:${pct(feitos,d.itens.length)}%;background:var(--accent)"></span></div><button class="btn btn-p btn-full" data-act="continuar">Continuar missão</button></div>`;
   } else if (d && d.concluida){
     const ac = d.itens.filter(i => i.ok).length;
-    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão cumprida</h2><p>${plural(ac,"acerto","acertos")} em ${plural(d.itens.length,"questão","questões")}${d.tipo === "minima" ? ", na missão mínima" : ""}. O dia já está marcado.</p><div class="missao-op">${d.tipo === "minima" ? `<button class="btn btn-p" data-act="completa"><span>Completar a missão</span><span>até 40 min</span></button>` : `<button class="btn btn-s" data-act="mais5"><span>Mais 5 questões</span><span>opcional</span></button>`}</div></div>`;
+    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão cumprida</h2><p>${plural(ac,"acerto","acertos")} em ${plural(d.itens.filter(i=>!i.contato).length,"respondida","respondidas")} · ${plural(d.itens.filter(i=>i.contato).length,"primeiro contato","primeiros contatos")}${d.tipo === "minima" ? ", na missão mínima" : ""}. O dia já está marcado.</p><div class="missao-op">${d.tipo === "minima" ? `<button class="btn btn-p" data-act="completa"><span>Completar a missão</span><span>conforme disponibilidade</span></button>` : `<button class="btn btn-s" data-act="mais5"><span>Mais 5 questões</span><span>opcional</span></button>`}</div></div>`;
   } else {
     const semNada = !venc.length && !totalNovas;
-    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão de hoje</h2>${semNada ? `<p>Você fez todas as questões disponíveis e não há revisão vencida. Você pode estudar uma unidade no Roteiro ou acrescentar um lote próprio.</p>` : `<p>Primeiro as revisões que venceram, depois as questões novas, usando a distribuição de treino do app. Os pesos de Joinville ainda precisam do novo edital.</p>
+    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão de hoje</h2>${semNada ? `<p>Sem questões compatíveis disponíveis agora. Registre o estudo de um recorte para iniciar sua prática.</p><button class="btn btn-p" data-go="roteiro">Continuar pelo roteiro</button>` : `<p>Primeiro as revisões vencidas, depois a prática dos recortes estudados. A sessão pode ser menor conforme as questões disponíveis. Você pode parar e continuar hoje.</p>
       <div class="missao-op">
-        <button class="btn btn-p" data-act="completa"><span>Missão completa</span><span>${nRevC ? plural(nRevC,"revisão","revisões") + " + " : ""}${nNovC} novas · ~40 min</span></button>
-        <button class="btn btn-s" data-act="minima"><span>Missão mínima</span><span>${nRevM ? plural(nRevM,"revisão","revisões") + " + " : ""}${nNovM} novas · ~10 min</span></button>
+        <button class="btn btn-p" data-act="completa"><span>Missão completa</span><span>${nRevC ? plural(nRevC,"revisão","revisões") + " + " : ""}${nNovC} para praticar · ~${(nRevC+nNovC)*2} min</span></button>
+        <button class="btn btn-s" data-act="minima"><span>Missão mínima</span><span>${nRevM ? plural(nRevM,"revisão","revisões") + " + " : ""}${nNovM} para praticar · ~${(nRevM+nNovM)*2} min</span></button>
       </div>`}</div>`;
   }
   const dt = new Date(); const dow = (dt.getDay() + 6) % 7; const seg = somaDias(h, -dow);
@@ -1215,7 +1210,7 @@ function renderHoje(){
   const ests = Object.values(S.est).filter(e => conta(e) && emTreino(Q(e.qid)));
   const ined = estatIneditas(ests);
   const cad = ests.filter(noCaderno).length;
-  const amanha = ests.filter(e => e.proxima === somaDias(h,1)).length;
+  const amanha = ests.filter(e => emMissao(Q(e.qid)) && e.proxima === somaDias(h,1)).length;
   const radar = S.c.indice.radar;
   return `
   ${S.c.doCache ? `<div class="vazio small">Sem conexão para atualizar o conteúdo: usando o conteúdo incluído nesta versão do app.</div>` : ""}
@@ -1282,7 +1277,7 @@ function renderQuestoes(){
 function renderErros(){
   const u = S.ui;
   const cad = Object.values(S.est).filter(noCaderno).sort((a,b) => (a.proxima||"") < (b.proxima||"") ? -1 : 1);
-  const venc = cad.filter(e => e.proxima <= hoje());
+  const venc = vencidas().filter(noCaderno);
   const lista = cad.filter(e => u.eMotivo === "todos" || (u.eMotivo === "sem" ? !e.motivo : e.motivo === u.eMotivo));
   const contM = {}; cad.forEach(e => { const k = e.motivo || "sem"; contM[k] = (contM[k]||0) + 1; });
   const maxM = Math.max(1, ...Object.values(contM));
@@ -1303,9 +1298,9 @@ function renderErros(){
   <section class="card" style="padding-block:4px">${lista.map(e => {
     const q = Q(e.qid); const aberto = u.eAberto === e.qid;
     const ult = e.tent[e.tent.length-1];
-    const venceu = e.proxima <= hoje();
+    const disponivel = emMissao(q), venceu = disponivel && e.proxima <= hoje();
     return `<div class="erro">
-      <button class="qitem" style="padding:0;border:0" data-act="eabrir" data-id="${esc(e.qid)}" aria-expanded="${aberto}"><span class="qdot" data-s="${situacao(e.qid)}" aria-hidden="true"></span><span class="grow"><span class="qmeta">${esc(nomeBloco(q.materia))} · errou ${e.erros}x${e.motivo ? " · " + esc(MOTIVOS.find(m => m.id === e.motivo)?.t || "") : ""}</span><span class="qtxt">${esc(q.enunciado)}</span></span><span class="chip ${venceu ? "chip-bad" : ""}">${venceu ? "revisar hoje" : esc(quandoVolta(e.proxima))}</span></button>
+      <button class="qitem" style="padding:0;border:0" data-act="eabrir" data-id="${esc(e.qid)}" aria-expanded="${aberto}"><span class="qdot" data-s="${situacao(e.qid)}" aria-hidden="true"></span><span class="grow"><span class="qmeta">${esc(nomeBloco(q.materia))} · errou ${e.erros}x${e.motivo ? " · " + esc(MOTIVOS.find(m => m.id === e.motivo)?.t || "") : ""}</span><span class="qtxt">${esc(q.enunciado)}</span></span><span class="chip ${venceu ? "chip-bad" : ""}">${!disponivel ? "Aguardando base ou conferência" : venceu ? "revisar hoje" : esc(quandoVolta(e.proxima))}</span></button>
       ${aberto ? `<div class="erro-corpo">
         <p class="small"><b>Certa (${q.correta}):</b> ${esc(q.alternativas[q.correta])}</p>
         ${ult && !ult.ok && ult.r === NAO_SEI ? `<p class="small"><b>Você marcou:</b> Não sei</p>` : ult && !ult.ok && q.alternativas[ult.r] ?`<p class="small"><b>Você marcou (${esc(ult.r)}):</b> ${esc(q.alternativas[ult.r])}</p>` : ""}
@@ -1872,6 +1867,7 @@ function normalizarQuestaoExtra(x){
 }
 function montarExtras(){
   if(!S.c.mapa)return;
+  indexarContatos();
   if(!S.c.baseQ)S.c.baseQ=S.c.q.filter(q=>!q.extra);
   S.c.q=S.c.baseQ.slice(); S.c.porId=Object.create(null);
   for(const u of ROADMAP.unidades)S.c.assuntos['roteiro-'+u.id]={id:'roteiro-'+u.id,materia:u.materia,assunto:`${u.id} · ${u.titulo}`,prioridade:'media',base:u.recorte,evidencia:[]};
@@ -1887,38 +1883,116 @@ function montarExtras(){
   }
   S.c.q.forEach(q=>S.c.porId[q.id]=q);S.c.treino=S.c.q.filter(emTreino);
 }
-const emMissao = q => emTreino(q)&&(!q.extra||q.em_missoes===true);
+function requisitosQuestao(q){
+  if (!q) return [];
+  if (q.extra){
+    const v = S.raw.config['vinculo-'+q.id];
+    if (!v || v.unidade !== q.unidade) return [];
+    const partes = partesUnidade(q.unidade).map(p => p.id);
+    if (v.inteira === true) return partes;
+    if (Array.isArray(v.partes) && v.partes.every(id => partes.includes(id))) return v.partes;
+    return [];
+  }
+  const vinculo = VINCULOS_CONFERIDOS[q.id];
+  return vinculo && vinculo[0] === (q.revisao || 1) ? vinculo.slice(1) : [];
+}
+function indexarContatos(){
+  S.c.contatos = new Map();
+  for (const doc of Object.values(S.raw.config)){
+    if (!doc?.id?.startsWith('contato-') || !doc.qid) continue;
+    const lista = S.c.contatos.get(doc.qid) || [];
+    lista.push(doc);
+    S.c.contatos.set(doc.qid, lista);
+  }
+  for (const lista of S.c.contatos.values()) lista.sort((a,b) => a.em.localeCompare(b.em) || a.id.localeCompare(b.id));
+}
+function contatos(qid){ return S.c.contatos?.get(qid) || []; }
+function contatoPendente(q){
+  const ultimo = contatos(q.id).at(-1);
+  return ultimo && S.raw.config['liberacao-'+q.id]?.contato !== ultimo.id ? ultimo : null;
+}
+function emMissao(q){
+  if (!emTreino(q) || (q.extra && !q.em_missoes) || S.est[q.id]?.contestada || contatoPendente(q)) return false;
+  const partes = requisitosQuestao(q);
+  return partes.length > 0 && partes.every(estudado);
+}
+function liberarContato(q){
+  if (!q) return;
+  const contato = contatoPendente(q), partes = requisitosQuestao(q);
+  if (!contato || !partes.length || !partes.every(estudado)) return;
+  const id = 'liberacao-'+q.id;
+  enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),contato:contato.id}});
+}
+
 function questoesUnidade(id){
   const u=unidadeRoteiro(id);if(!u)return [];
   return S.c.treino.filter(q=>q.extra?q.unidade===id:u.assuntos.includes(q.assunto));
 }
 function registroUnidade(id){return S.raw.config['estudo-'+id]||null;}
-function renderRoteiro(){
-  const regs=ROADMAP.unidades.filter(u=>registroUnidade(u.id));
-  return `<section class="card sec"><span class="label">Roteiro · versão ${esc(ROADMAP.versao)}</span><h2>Seu caminho de estudo</h2>
-    <p>Escolha uma unidade, delimite o recorte e estude na fonte. Você pode praticar no caderno, em outro chat ou aqui.</p>
-    <p class="small muted">Mapa provisório de pré-edital, baseado em seis programas. Faixas indicam prioridade; não são etapas obrigatórias. ${regs.length===1?'1 unidade tem':regs.length+' unidades têm'} registro informado por você. Isso não mede domínio.</p>
-    <div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn btn-n" data-act="exportar-roadmap">Baixar roadmap</button><button class="btn btn-s" data-act="resumo-chat">Resumo para outro chat</button></div></section>
-    ${ROADMAP.faixas.map((f,i)=>`<details class="card sec" ${i===0?'open':''}><summary><b>${esc(f.nome)}</b></summary><p class="small muted">${esc(f.descricao)}</p><div class="stack">${ROADMAP.unidades.filter(u=>u.faixa===f.id).map(u=>{
-      const r=registroUnidade(u.id),qs=questoesUnidade(u.id),n=qs.filter(q=>q.extra).length;
-      return `<button class="qitem" data-act="unidade" data-id="${esc(u.id)}"><span class="grow"><span class="qmeta">${esc(u.id)} · ${esc(u.materia)}</span><span class="qtxt">${esc(u.titulo)}</span><span class="small muted" style="display:block">${esc(ESTAGIOS_ROTEIRO[r?.estagio]||ESTAGIOS_ROTEIRO.nao_iniciado)} · ${plural(qs.length,'questão relacionada','questões relacionadas')}${n?` (${n} ${n===1?'adicionada':'adicionadas'})`:''}</span></span></button>`;
-    }).join('')}</div></details>`).join('')}`;
+function registroParte(id){ return S.raw.config['recorte-' + id]; }
+function estudado(id){ return !!registroParte(id)?.concluidoEm; }
+function unidadeCompleta(id){ return partesUnidade(id).every(p => estudado(p.id)); }
+function proximaParte(id){ return partesUnidade(id).find(p => !estudado(p.id)) || partesUnidade(id)[0]; }
+function continuarEstudo(){
+  const abertos = [...recortes.values()].filter(p => registroParte(p.id) && !estudado(p.id));
+  abertos.sort((a,b) => registroParte(b.id).em.localeCompare(registroParte(a.id).em));
+  if (abertos.length) return {parte:abertos[0], motivo:'Você salvou um ponto de parada neste recorte.'};
+  const id = ORDEM_ESTUDO.find(id => !unidadeCompleta(id) && unidadeRoteiro(id).prerequisitos.every(unidadeCompleta));
+  if (!id) return null;
+  const pre = unidadeRoteiro(id).prerequisitos;
+  return {parte:proximaParte(id), motivo:pre.length ? 'Você já registrou o estudo inicial de ' + pre.join(', ') + '.' : 'É a próxima unidade da sequência que pode ser iniciada diretamente.'};
 }
-function abrirUnidade(id){
-  const u=unidadeRoteiro(id);if(!u)return;
-  const r=registroUnidade(id),qs=questoesUnidade(id),link=urlSegura(u.url);
-  abrirSheet(`<div class="row" style="justify-content:space-between"><span class="label">${esc(id)} · ${esc(u.materia)}</span><button class="btn btn-s btn-sm" data-act="fechar-sheet">Fechar</button></div>
-    <h2>${esc(u.titulo)}</h2><p><b>Recorte:</b> ${esc(u.recorte)}</p><p class="small"><b>Antes ajuda saber:</b> ${esc(u.prerequisitos.join(', ')||'Sem pré-requisito indicado.')}</p>
-    <p class="small"><b>Por que estudar:</b> ${esc(u.evidencia)}</p><p class="small"><b>Fonte inicial:</b> ${esc(u.fonte)}</p>
-    ${link?`<a class="btn btn-o" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Abrir fonte</a>`:''}
-    <p class="small"><b>Busca sugerida de aula:</b> ${esc(u.busca)}.</p><p class="small"><b>O que observar:</b> ${esc(u.verificacao)}</p>
-    <p class="small muted">As questões do banco original são relacionadas por assunto e podem cobrir um recorte maior. Não é necessário fazê-las logo após a aula.</p>
-    <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn btn-n" data-act="treinar-unidade" data-id="${esc(id)}" ${qs.length?'':'disabled'}>Treinar este assunto (${qs.length})</button><button class="btn btn-s" data-act="novas-questoes" data-id="${esc(id)}">Adicionar questões</button></div>
-    <hr><form id="form-estudo" data-id="${esc(id)}"><b>Registro de estudo informado por você</b>
-      <label class="stack small" for="estagio-unidade">Situação<select id="estagio-unidade" class="sel">${Object.entries(ESTAGIOS_ROTEIRO).map(([k,v])=>`<option value="${k}" ${(r?.estagio||'em_estudo')===k?'selected':''}>${esc(v)}</option>`).join('')}</select></label>
-      <label class="stack small" for="nota-estudo">O que fiz, fonte, resultado e ajuda recebida<textarea class="nota" id="nota-estudo" maxlength="2500" placeholder="Ex.: li o recorte, resolvi 3 questões sem consulta; confundi causa e conclusão.">${esc(r?.nota||'')}</textarea></label>
-      <label class="stack small" for="proximo-estudo">Próxima ação<textarea class="nota" id="proximo-estudo" maxlength="800" placeholder="Ex.: retomar conectivos com outro texto.">${esc(r?.proximo||'')}</textarea></label>
-      <p class="small muted">Este campo guarda seu último ponto de parada nesta unidade. Preserve as evidências úteis ao atualizar. O registro não declara domínio; uma retomada deve indicar o resultado observado.</p><button class="btn btn-n btn-full" type="submit">Salvar ponto de parada</button></form>`,u.titulo);
+function botaoParte(parte, texto, classe='btn btn-o'){
+  return `<button class="${classe}" data-act="unidade" data-id="${esc(parte.unidade)}" data-parte="${esc(parte.id)}">${esc(texto)}</button>`;
+}
+function estadoEstudo(id){
+  const partes = partesUnidade(id), n = partes.filter(p => estudado(p.id)).length;
+  if (n === partes.length) return '✓ Estudo inicial realizado';
+  if (n || partes.some(p => registroParte(p.id))) return 'Em estudo';
+  return 'Não iniciado';
+}
+function linhaUnidade(id){
+  const u = unidadeRoteiro(id), partes = partesUnidade(id), estado = estadoEstudo(id);
+  return `<button class="qitem" data-act="unidade" data-id="${id}"><span class="grow"><span class="qmeta">${id} · ${esc(u.materia)}</span>
+    <span class="qtxt">${esc(u.titulo)}</span><span class="small ${unidadeCompleta(id)?'chip chip-ok':'muted'}">${estado} · ${partes.filter(p=>estudado(p.id)).length}/${partes.length} partes</span>
+    ${registroUnidade(id)?'<span class="small muted"> · Registro anterior disponível</span>':''}</span></button>`;
+}
+function renderRoteiro(){
+  const sugestao = continuarEstudo(), p = sugestao?.parte;
+  const recordar = [...recortes.values()].filter(p => estudado(p.id) && registroParte(p.id).concluidoEm.slice(0,10) < hoje()
+    && !S.c.treino.some(q => emMissao(q) && requisitosQuestao(q).includes(p.id)))
+    .sort((a,b) => registroParte(b.id).concluidoEm.localeCompare(registroParte(a.id).concluidoEm))[0];
+  return `<section class="card sec"><span class="label">Roteiro</span><h2>Continuar estudo</h2>
+    ${p ? `<p><b>${p.unidade} · ${esc(unidadeRoteiro(p.unidade).titulo)}</b></p><p>${esc(p.titulo)}</p>
+      <p class="small">${esc(sugestao.motivo)}</p>${registroParte(p.id)?.proximo?`<p>Ponto de parada · ${esc(registroParte(p.id).proximo)}</p>`:''}
+      ${botaoParte(p,'Abrir recorte','btn btn-n')}` : '<p>Você percorreu a sequência inicial. Escolha um recorte para retomar.</p>'}</section>
+    ${recordar?`<section class="card sec"><h2>Recordação pelo caderno</h2><p>${esc(recordar.verificar)}</p>${botaoParte(recordar,recordar.unidade+' · '+recordar.titulo)}</section>`:''}
+    <section class="card sec"><h2>Sequência recomendada</h2><p class="small muted">Escolha uma unidade para estudar no seu ritmo. A marca ✓ indica o estudo que você registrou.</p>${ORDEM_ESTUDO.map(linhaUnidade).join('')}</section>
+    <details class="card sec"><summary>Reserva · 4 unidades</summary>${RESERVA_ESTUDO.map(linhaUnidade).join('')}</details>
+    <div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn btn-n" data-act="exportar-roadmap">Baixar roteiro</button><button class="btn btn-s" data-act="resumo-chat">Resumo para outro chat</button></div>`;
+}
+function abrirUnidade(id, parteId){
+  const u = unidadeRoteiro(id); if (!u) return;
+  const partes = partesUnidade(id), p = partes.find(p=>p.id===parteId) || proximaParte(id);
+  const r = registroParte(p.id), antigo = registroUnidade(id), link = urlSegura(u.url);
+  const pratica = S.c.treino.filter(q => emMissao(q) && requisitosQuestao(q).includes(p.id));
+  const pendentes = S.c.treino.filter(q => requisitosQuestao(q).includes(p.id) && contatoPendente(q));
+  abrirSheet(`<div class="row"><span class="label">${id} · ${esc(u.materia)}</span><button class="btn btn-s btn-sm" data-act="fechar-sheet">Fechar</button></div>
+    <h2>${esc(u.titulo)}</h2><p class="small">Objetivo da unidade · ${esc(u.recorte)}</p>
+    ${u.prerequisitos.length?`<div><b>Antes ajuda saber</b><div class="stack">${u.prerequisitos.map(id=>botaoParte(proximaParte(id),id+' · '+unidadeRoteiro(id).titulo+' · '+estadoEstudo(id))).join('')}</div></div>`:''}
+    <div class="stack"><b>Partes do estudo inicial</b>${partes.map(parte=>botaoParte(parte,(estudado(parte.id)?'✓ ':registroParte(parte.id)?'Em estudo · ':'')+parte.titulo,parte.id===p.id?'btn btn-n':'btn btn-s')).join('')}</div>
+    <h3>${esc(p.titulo)}</h3><p class="small">Nesta etapa, concentre-se em ${esc(p.titulo)}.</p>
+    <p><b>Onde estudar</b><br>${esc(u.fonte)}</p>${link?`<a class="btn btn-o" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Abrir fonte indicada</a>`:''}
+    <p class="small">Busca de aula · ${esc(u.busca)}</p><p><b>Recordação pelo caderno</b><br>${esc(p.verificar)}</p>
+    ${antigo?`<section class="fund"><b>Seu registro anterior · ${esc(ESTAGIOS_ROTEIRO[antigo.estagio]||id)}</b><p>${esc(antigo.nota)}</p><p>${esc(antigo.proximo)}</p><small>Você pode confirmar abaixo cada parte já percorrida.</small></section>`:''}
+    <form class="stack" id="form-estudo" data-parte="${p.id}"><b class="${estudado(p.id)?'chip chip-ok':''}">${estudado(p.id)?'✓ Estudo inicial realizado':r?'Em estudo':'Não iniciado'}</b>
+    <label class="stack small">O que estudei<textarea class="nota" id="nota-estudo" maxlength="2500">${esc(r?.nota||'')}</textarea></label>
+    <label class="stack small">Ponto de parada ou próxima ação<textarea class="nota" id="proximo-estudo" maxlength="800">${esc(r?.proximo||'')}</textarea></label>
+    <button class="btn btn-o" type="submit">Salvar ${estudado(p.id)?'anotação':'ponto de parada'}</button>
+    ${estudado(p.id)?'':'<button class="btn btn-n" type="submit" value="concluir">Confirmar estudo inicial deste recorte</button>'}</form>
+    ${pendentes.length?`<section class="stack"><b>Retomar a base</b>${pendentes.map(q=>`<p class="small">${esc(q.enunciado)}</p><button class="btn btn-o" data-act="liberar-contato" data-id="${esc(q.id)}" data-parte="${p.id}" ${requisitosQuestao(q).every(estudado)?'':'disabled'}>Estudei a base · liberar esta questão</button>`).join('')}</section>`:''}
+    <div class="stack"><button class="btn btn-s" data-act="treinar-parte" data-parte="${p.id}" ${pratica.length?'':'disabled'}>Praticar este recorte (${pratica.length})</button>
+    <button class="btn btn-s" data-act="novas-questoes" data-id="${id}">Adicionar questões</button></div>`,u.titulo);
 }
 let lotePendente=null;
 function exemploLote(unidade){
@@ -1972,13 +2046,18 @@ function mudarQuestaoExtra(id,campo,valor){
 function htmlQuestoesProprias(){
   const qs=S.c.q.filter(q=>q.extra);
   return `<section class="card sec"><div class="sec-h"><span class="label">Treino do que você estudou</span><button class="btn btn-n btn-sm" data-act="novas-questoes">Adicionar questões</button></div><p class="small muted">Escolha a unidade no Roteiro ou filtre o assunto abaixo. Importadas começam no treino livre; podem ser incluídas nas missões depois da conferência.</p>
-    ${qs.length?`<details><summary>Gerenciar ${plural(qs.length,'questão adicionada','questões adicionadas')}</summary>${qs.map(q=>`<div class="extra-item"><p class="small"><b>${esc(q.unidade)} · ${esc(q.id)}</b><br>${esc(q.enunciado.slice(0,150))}</p><p class="small muted">${esc(q.tipo)} · ${esc(q.fonte)}</p><label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="habilitada" ${q.em_missoes?'checked':''}>Conferi o conteúdo; incluir nas missões e revisões</label><label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="ativa" ${q.uso==='treino'?'checked':''}>Disponível no treino</label></div>`).join('')}</details>`:''}</section>`;
+    ${qs.length?`<details><summary>Gerenciar ${plural(qs.length,'questão adicionada','questões adicionadas')}</summary>${qs.map(q=>`<div class="extra-item"><p class="small"><b>${esc(q.unidade)} · ${esc(q.id)}</b><br>${esc(q.enunciado.slice(0,150))}</p><p class="small muted">${esc(q.tipo)} · ${esc(q.fonte)}</p><form class="stack" data-form-vinculo="${esc(q.id)}"><label class="stack small">Conteúdo necessário para responder <select class="sel" multiple name="partes" aria-label="Recortes exigidos por ${esc(q.id)}"><option value="inteira" ${S.raw.config['vinculo-'+q.id]?.inteira?'selected':''}>Toda a unidade ${esc(q.unidade)}</option>${partesUnidade(q.unidade).map(p=>`<option value="${p.id}" ${S.raw.config['vinculo-'+q.id]?.partes?.includes(p.id)?'selected':''}>${esc(p.titulo)}</option>`).join('')}</select></label><button class="btn btn-o" type="submit">Confirmar vínculo ao conteúdo</button></form><label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="habilitada" ${q.em_missoes?'checked':''}>Conferi o conteúdo; incluir nas missões e revisões</label><label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="ativa" ${q.uso==='treino'?'checked':''}>Disponível no treino</label></div>`).join('')}</details>`:''}</section>`;
 }
 function textoResumoChat(){
   let t=`# Continuidade — Missão Guarda Joinville\nRoadmap v${ROADMAP.versao}; exportado ${agoraISO()}.\nMapa provisório de pré-edital. Anexe também o roadmap completo.\n\n## Registros informados pelo estudante\n`;
   const regs=ROADMAP.unidades.filter(u=>registroUnidade(u.id));
   if(!regs.length)t+='Ainda não há registros manuais. A ausência de registro não prova ausência de estudo.\n';
   for(const u of regs){const r=registroUnidade(u.id);t+=`\n### ${u.id} — ${u.titulo}\n${ESTAGIOS_ROTEIRO[r.estagio]||'Em estudo'}; registro ${r.em}.\n${r.nota||''}\nPróxima ação: ${r.proximo||'não registrada'}\n`;}
+  t+='\n## Recortes informados\n';
+  for(const p of recortes.values()){
+    const r=registroParte(p.id);
+    if(r)t+=`- ${p.unidade} · ${p.titulo} · ${r.concluidoEm?'Estudo inicial realizado':'Em estudo'}\n  ${r.nota}\n  Próxima ação: ${r.proximo}\n`;
+  }
   t+='\n## Tentativas no app por unidade\nAs unidades podem compartilhar questões relacionadas. Não somar linhas como cobertura total. Consulta e ajuda externa não são medidas automaticamente.\n';
   for(const u of ROADMAP.unidades){const qs=questoesUnidade(u.id),es=qs.map(q=>S.est[q.id]).filter(e=>e?.tent?.length);if(!es.length)continue;const nt=es.reduce((a,e)=>a+e.tent.length,0),ac=es.filter(e=>e.tent[0].ok).length;t+=`- ${u.id}: ${es.length} itens diferentes; ${nt} tentativas registradas; ${ac}/${es.length} acertos na primeira tentativa registrada.\n`;}
   t+='\nTutor: preserve histórico, peça evidência antes de declarar aprendizagem e entregue um recorte executável. Questões importadas não são automaticamente verificadas. Não estime aprovação a partir dessas contagens.\n';return t;
@@ -1993,7 +2072,17 @@ function abrirResumoChat(){
 document.addEventListener('click',ev=>{
   const b=ev.target.closest('[data-act]');if(!b)return;
   switch(b.dataset.act){
-    case 'unidade':abrirUnidade(b.dataset.id);break;
+    case 'unidade':abrirUnidade(b.dataset.id,b.dataset.parte);break;
+    case 'liberar-contato':{
+      liberarContato(Q(b.dataset.id));
+      const p=recortes.get(b.dataset.parte); abrirUnidade(p.unidade,p.id); render();break;
+    }
+    case 'treinar-parte':{
+      const parte=recortes.get(b.dataset.parte);
+      const ids=idsTreino(S.c.treino.filter(q=>emMissao(q)&&requisitosQuestao(q).includes(parte.id)));
+      if(ids.length){fecharSheet();abrirSessao({modo:'treino',titulo:parte.titulo,ids});}
+      break;
+    }
     case 'treinar-unidade':{const u=unidadeRoteiro(b.dataset.id),ids=idsTreino(questoesUnidade(b.dataset.id));if(ids.length){fecharSheet();abrirSessao({modo:'treino',titulo:u.id+' · '+u.titulo,ids});}break;}
     case 'novas-questoes':abrirImportQuestoes(b.dataset.id);break;
     case 'modelo-lote':baixarTexto('Modelo_Questoes_Guarda.json',JSON.stringify(exemploLote(b.dataset.id),null,2),'application/json');break;
@@ -2001,7 +2090,7 @@ document.addEventListener('click',ev=>{
     case 'importar-lote':try{if(lotePendente){const n=importarLoteValidado(lotePendente);lotePendente=null;fecharSheet();ir('questoes');toast(`${plural(n,'questão adicionada','questões adicionadas')} ao treino livre.`);}}catch(e){$('#lote-mensagem').textContent=e.message;}break;
     case 'resumo-chat':abrirResumoChat();break;
     case 'baixar-resumo':baixarTexto('Resumo_Para_Tutor.md',textoResumoChat(),'text/markdown;charset=utf-8');break;
-    case 'exportar-roadmap':baixarTexto('Roadmap_Guarda_Joinville.md',ROADMAP_TEXTO,'text/markdown;charset=utf-8');break;
+    case 'exportar-roadmap':baixarTexto('Roadmap_Guarda_Joinville.md','# Sequência recomendada\n\n'+[...ORDEM_ESTUDO,...RESERVA_ESTUDO].map(id=>id+' · '+unidadeRoteiro(id).titulo+'\n'+partesUnidade(id).map(p=>'  - '+p.titulo).join('\n')).join('\n')+'\n\n'+ROADMAP_TEXTO,'text/markdown;charset=utf-8');break;
   }
 });
 document.addEventListener('change',ev=>{
@@ -2014,10 +2103,22 @@ document.addEventListener('change',ev=>{
 });
 document.addEventListener('input',ev=>{if(ev.target.id==='lote-texto'){lotePendente=null;const p=$('#lote-previa');if(p)p.innerHTML='';}});
 document.addEventListener('submit',ev=>{
-  if(ev.target.id!=='form-estudo')return;ev.preventDefault();const u=unidadeRoteiro(ev.target.dataset.id);if(!u)return;
-  const id='estudo-'+u.id,estagio=$('#estagio-unidade').value;if(!Object.hasOwn(ESTAGIOS_ROTEIRO,estagio))return;
-  enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),unidade:u.id,estagio,nota:$('#nota-estudo').value.slice(0,2500),proximo:$('#proximo-estudo').value.slice(0,800)}});
-  fecharSheet();render();toast('Ponto de parada salvo.');
+  if(ev.target.dataset.formVinculo){
+    ev.preventDefault();
+    const q=Q(ev.target.dataset.formVinculo); if(!q?.extra)return;
+    const escolha=new FormData(ev.target).getAll('partes');
+    const id='vinculo-'+q.id, inteira=escolha.includes('inteira');
+    const partes=inteira?[]:partesUnidade(q.unidade).filter(p=>escolha.includes(p.id)).map(p=>p.id);
+    enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),unidade:q.unidade,inteira,partes}});
+    render();toast(inteira||partes.length?'Vínculo confirmado.':'Questão aguardando conferência.');return;
+  }
+  if(ev.target.id!=='form-estudo')return;
+  ev.preventDefault();
+  const p=recortes.get(ev.target.dataset.parte); if(!p)return;
+  const id='recorte-'+p.id, em=agoraISO(), concluir=ev.submitter?.value==='concluir';
+  const concluidoEm=registroParte(p.id)?.concluidoEm || (concluir ? em : null);
+  enfileirar('config/'+id,{k:'set',d:{id,em,concluidoEm,nota:$('#nota-estudo').value.slice(0,2500),proximo:$('#proximo-estudo').value.slice(0,800)}});
+  fecharSheet();render();toast(concluir?'Estudo inicial registrado.':'Anotação salva.');
 });
 
 /* ============ Início ============ */
