@@ -240,7 +240,7 @@ mark{background:var(--accent-soft);color:inherit;border-radius:3px;padding:0 2px
 .alt[data-r="errada"] b{background:var(--bad);color:#fff}
 .alt[disabled]{cursor:default;opacity:1}
 .alt[data-r="neutra"]{opacity:.6}
-.alt-ns{border-style:dashed}
+.alt-ns{grid-template-columns:1fr;border-style:dashed;min-height:48px}
 .alt[data-r="ns"]{border-style:solid;border-color:var(--warn);background:var(--warn-bg)}
 .alt[data-r="ns"] b{background:var(--warn);color:var(--warn-bg)}
 .fb-ns{background:var(--warn-bg)} .fb-ns h3{color:var(--warn)}
@@ -567,7 +567,11 @@ function planoDoDia(data){
     it.c = t && !it.contato ? t.c : 0;
     return it.feito || data !== hoje() || emMissao(Q(it.q));
   });
-  return {data, tipo: raw.tipo === "completa" ? "completa" : "minima", itens: validos, concluida: validos.length > 0 && validos.every(i => i.feito), inicio: raw.inicio || null};
+  const temSuspensas = itens.length > validos.length;
+  const ultimaInclusao = itens.reduce((max,it)=>Math.max(max,it.o),0);
+  const fimSalvo = S.raw.config['fim-missao-'+data];
+  const encerrada = data < hoje() && fimSalvo?.ultimaInclusao === ultimaInclusao;
+  return {data, temSuspensas, ultimaInclusao, tipo: raw.tipo === "completa" ? "completa" : "minima", itens: validos, concluida: encerrada || (validos.length > 0 && validos.every(i => i.feito)), inicio: raw.inicio || null};
 }
 const diaHoje = () => planoDoDia(hoje());
 
@@ -950,7 +954,7 @@ function escolherNovas(limite, excluir){
   const usados = new Set(excluir), grupos = new Map(), semente = hoje();
   for (const q of S.c.treino){
     if (usados.has(q.id) || S.est[q.id]?.tent.length || !emMissao(q)) continue;
-    const parte = requisitosQuestao(q).sort((a,b) => registroParte(b).concluidoEm.localeCompare(registroParte(a).concluidoEm))[0];
+    const parte = [...requisitosQuestao(q)].sort((a,b) => registroParte(b).concluidoEm.localeCompare(registroParte(a).concluidoEm))[0];
     if (!grupos.has(parte)) grupos.set(parte, []);
     grupos.get(parte).push(q.id);
   }
@@ -1017,12 +1021,12 @@ function itemAtualDisponivel(){
   const s = S.sessao;
   return s.modo !== 'missao' || (emMissao(Q(s.atual)) && planoDoDia(s.data)?.itens.some(i=>i.q===s.atual && !i.feito));
 }
-function responder(certeza){
+function responder(certeza, mostrarCorrecao=true){
   const s = S.sessao; if (!s || s.fase !== "pergunta" || !s.sel) return;
   if (!itemAtualDisponivel()){ proxima(); return; }
   const q = Q(s.atual); const item = s.itens[s.i];
   if (s.sel === PRIMEIRO_CONTATO){
-    primeiroContato(q,s);
+    primeiroContato(q,s,mostrarCorrecao);
     s.ult = {contato:true,alt:s.sel};
     s.res.push({q:q.id,contato:true});
   } else {
@@ -1036,18 +1040,29 @@ function responder(certeza){
     s.res.push({q:q.id,ok,certeza,rev:item?.rev});
   }
   s.fase = "resposta";
-  if (s.modo === "missao"){ const d = planoDoDia(s.data); if (d){ s.itens = d.itens; s.i = Math.max(0, s.itens.findIndex(x => x.q === q.id)); } }
+  if (s.modo === "missao"){ const d = planoDoDia(s.data); if (d){ registrarFimComSuspensas(d); s.itens = d.itens; s.i = Math.max(0, s.itens.findIndex(x => x.q === q.id)); } }
   else if (item) item.feito = true;
+  if (s.sel===PRIMEIRO_CONTATO && !mostrarCorrecao){ proxima(); return; }
   renderPlayer();
   const fb = document.querySelector(".fb");
   if (fb) setTimeout(() => fb.scrollIntoView({behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block:"start"}), 30);
+}
+// Uma pendência legada suspensa hoje não deve desfazer o selo quando o dia passar.
+function registrarFimComSuspensas(d){
+  if (!d?.concluida || !d.temSuspensas) return;
+  const id='fim-missao-'+d.data;
+  if (S.raw.config[id]?.ultimaInclusao!==d.ultimaInclusao)
+    enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),ultimaInclusao:d.ultimaInclusao}});
 }
 function proxima(){
   const s = S.sessao; if (!s) return;
   if (s.modo === "missao"){
     const d = planoDoDia(s.data); if (d) s.itens = d.itens;
     const n = s.itens.findIndex(x => !x.feito && emMissao(Q(x.q)));
-    if (n < 0) s.fim = true; else { s.i = n; s.atual = s.itens[n].q; }
+    if (n < 0){
+      s.fim = true;
+      registrarFimComSuspensas(d);
+    } else { s.i = n; s.atual = s.itens[n].q; }
   } else {
     s.i++;
     if (s.i >= s.itens.length) s.fim = true; else s.atual = s.itens[s.i].q;
@@ -1090,10 +1105,10 @@ function htmlArtigo(lei, art, buscar, semRotulo){
   }).join("");
 }
 
-function primeiroContato(q, s){
+function primeiroContato(q, s, respostaVista=true){
   const em=agoraISO(), id='contato-'+Date.now().toString(36)+'-'+S.meta.dev+'-'+(++contadorT).toString(36);
   enfileirar('config/'+id,{k:'set',d:{id,em,qid:q.id,rv:q.revisao||1,
-    respostaVista:true,contexto:s.modo==='missao'?'m:'+s.data:'t'}});
+    respostaVista,contexto:s.modo==='missao'?'m:'+s.data:'t'}});
   indexarContatos();
 }
 function htmlBase(q){
@@ -1160,7 +1175,9 @@ function renderPlayer(manterScroll){
   const ultima = s.modo === "missao" ? s.itens.every(x => x.feito) : s.i + 1 >= total;
   const pe = respondida
     ? `<div class="p-pe"><div class="p-pe-in um"><button class="btn btn-p btn-full" data-act="proxima">${ultima ? "Concluir" : "Próxima"}</button></div></div>`
-    : s.sel === NAO_SEI || s.sel === PRIMEIRO_CONTATO
+    : s.sel === PRIMEIRO_CONTATO
+    ? `<div class="p-pe"><div class="p-pe-in"><button class="btn btn-s" data-act="pular-contato">Registrar e seguir</button><button class="btn btn-p" data-act="resp">Ver a resposta</button></div></div>`
+    : s.sel === NAO_SEI
     ? `<div class="p-pe"><div class="p-pe-in um"><button class="btn btn-p btn-full" data-act="resp" data-c="0">Ver a resposta</button></div></div>`
     : `<div class="p-pe"><div class="p-pe-in"><button class="btn btn-s" data-act="resp" data-c="0" ${s.sel ? "" : "disabled"}>Estou na dúvida</button><button class="btn btn-p" data-act="resp" data-c="1" ${s.sel ? "" : "disabled"}>Tenho certeza</button></div></div>`;
   P.innerHTML = topo + corpo + pe;
@@ -1231,10 +1248,10 @@ function renderHoje(){
     missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)} · ${d.tipo === "completa" ? "missão completa" : "missão mínima"}</span><h2>Missão em andamento</h2><p>${feitos} de ${d.itens.length} feitas. Continua exatamente de onde parou.</p><div class="bar" style="background:var(--navy-2)"><span class="b-acc" style="width:${pct(feitos,d.itens.length)}%;background:var(--accent)"></span></div><button class="btn btn-p btn-full" data-act="continuar">Continuar missão</button></div>`;
   } else if (d && d.concluida){
     const ac = d.itens.filter(i => i.ok).length;
-    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão cumprida</h2><p>${plural(ac,"acerto","acertos")} em ${plural(d.itens.filter(i=>!i.contato).length,"respondida","respondidas")} · ${plural(d.itens.filter(i=>i.contato).length,"primeiro contato","primeiros contatos")}${d.tipo === "minima" ? ", na missão mínima" : ""}. O dia já está marcado.</p><div class="missao-op">${d.tipo === "minima" ? `<button class="btn btn-p" data-act="completa"><span>Completar a missão</span><span>conforme disponibilidade</span></button>` : `<button class="btn btn-s" data-act="mais5"><span>Mais 5 questões</span><span>opcional</span></button>`}</div></div>`;
+    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão cumprida</h2><p>${plural(ac,"acerto","acertos")} em ${plural(d.itens.filter(i=>!i.contato).length,"respondida","respondidas")} · ${plural(d.itens.filter(i=>i.contato).length,"primeiro contato","primeiros contatos")}${d.tipo === "minima" ? ", na missão mínima" : ""}. O dia já está marcado.</p><div class="missao-op">${d.tipo === "minima" ? `<button class="btn btn-p" data-act="completa"><span>Completar a missão</span><span>conforme disponibilidade</span></button>` : `<button class="btn btn-s" data-act="mais5"><span>Até 5 questões a mais</span><span>opcional</span></button>`}</div></div>`;
   } else {
     const semNada = !venc.length && !totalNovas;
-    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão de hoje</h2>${semNada ? `<p>Sem questões compatíveis disponíveis agora. Registre o estudo de um recorte para iniciar sua prática.</p><button class="btn btn-p" data-go="roteiro">Continuar pelo roteiro</button>` : `<p>Primeiro as revisões vencidas, depois a prática dos recortes estudados. A sessão pode ser menor conforme as questões disponíveis. Você pode parar e continuar hoje.</p>
+    missao = `<div class="missao"><div class="listras"></div><span class="label">${fmtDia(h)}</span><h2>Missão de hoje</h2>${semNada ? `<p>Sem questões compatíveis disponíveis agora. Registre o estudo de um recorte para iniciar sua prática.</p><button class="btn btn-p" data-go="roteiro">Continuar pelo roteiro</button>` : `<p>Primeiro as revisões vencidas, depois a prática dos recortes estudados. A sessão pode ser menor conforme as questões disponíveis. Você pode pausar e continuar a missão de hoje.</p>
       <div class="missao-op">
         <button class="btn btn-p" data-act="completa"><span>Missão completa</span><span>${nRevC ? plural(nRevC,"revisão","revisões") + " + " : ""}${nNovC} para praticar · ~${(nRevC+nNovC)*2} min</span></button>
         <button class="btn btn-s" data-act="minima"><span>Missão mínima</span><span>${nRevM ? plural(nRevM,"revisão","revisões") + " + " : ""}${nNovM} para praticar · ~${(nRevM+nNovM)*2} min</span></button>
@@ -1277,7 +1294,7 @@ function renderHoje(){
       <div><span class="chip chip-ok">Com certeza</span><p class="small">Sobe um degrau. Questão nova acertada com certeza só volta em 15 dias.</p></div>
       <div class="degraus" aria-label="Degraus de revisão">${[1,3,7,15,30].map((n,i) => `<span style="height:${18 + i*9}px">${n}d</span>`).join("")}<span style="height:66px;background:var(--ok-bg);color:var(--ok)">ok</span></div>
       <p class="small muted">Passou na revisão de 30 dias: entra em revisão longa, a cada 60 dias. Esse rótulo descreve o agendamento, não domínio da matéria. Uma questão sai do caderno de erros quando chega ao degrau de 30 dias.</p>
-      <p class="small muted">"Acerto na 1ª vez" conta a primeira resposta registrada no app. O app não sabe se você já conhecia a questão, consultou material ou recebeu ajuda. Repetir o mesmo item não demonstra domínio de toda a matéria.</p>
+      <p class="small muted">"Acerto na 1ª vez" conta a primeira tentativa registrada, inclusive quando houve um primeiro contato com a correção. O app não sabe se você já conhecia a questão, consultou material ou recebeu ajuda. Repetir o mesmo item não demonstra domínio de toda a matéria.</p>
     </div></details></section>`;
 }
 
@@ -1554,7 +1571,7 @@ function htmlVerificacao(){
     <ol class="small verif">
       <li><b>Dois aparelhos.</b> Toque em "Marcar este aparelho" aqui e no outro aparelho. Depois toque em "Sincronizar agora": os dois devem aparecer na lista.</li>
       <li><b>Sem conexão.</b> Com esta página aberta, ative o modo avião e toque em "Gravar teste sem conexão". Desative o modo avião e toque em "Sincronizar agora". Use "Conferir no banco" para confirmar o envio.</li>
-      <li><b>Restaurar duas vezes.</b> Exporte o histórico e restaure o mesmo arquivo duas vezes. Nas duas vezes, o app deve dizer que nada era novo.</li>
+      <li><b>Restaurar duas vezes.</b> Exporte o histórico e restaure o mesmo arquivo duas vezes. Confira se a segunda restauração mantém as mesmas contagens.</li>
     </ol>
     <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn btn-o btn-sm" data-act="marcar-aparelho" ${S.db ? "" : "disabled"}>Marcar este aparelho</button><button class="btn btn-o btn-sm" data-act="teste-offline">Gravar teste sem conexão</button><button class="btn btn-o btn-sm" data-act="conferir-banco" ${S.db && off ? "" : "disabled"}>Conferir no banco</button></div>
     ${linhas ? `<div class="scroll-x"><table class="tabela"><thead><tr><th>Aparelhos marcados</th><th class="n">Quando</th></tr></thead><tbody>${linhas}</tbody></table></div>` : ""}
@@ -1652,7 +1669,7 @@ function aplicarImportacao(p){
 function importarArquivo(file){
   const fr = new FileReader();
   fr.onload = () => {
-    try { const n = aplicarImportacao(JSON.parse(String(fr.result))); toast(n ? `Histórico restaurado: ${plural(n,"tentativa nova","tentativas novas")}.` : "Restaurado. Tudo o que estava no arquivo já estava aqui."); }
+    try { const n = aplicarImportacao(JSON.parse(String(fr.result))); toast(n ? `Histórico restaurado: ${plural(n,"tentativa nova","tentativas novas")}.` : "Backup restaurado. Registros combinados, sem tentativas novas."); }
     catch(e){ toast("Esse arquivo não é um histórico do Missão Guarda."); }
   };
   fr.onerror = () => toast("Não consegui ler o arquivo.");
@@ -1731,6 +1748,7 @@ document.addEventListener("click", ev => {
     case "mais5": maisCinco(); break;
     case "sair": fecharSessao(); break;
     case "sel": if (S.sessao && S.sessao.fase === "pergunta"){ S.sessao.sel = el.dataset.l; renderPlayer(true); } break;
+    case "pular-contato": if(S.sessao?.sel===PRIMEIRO_CONTATO) responder(false,false); break;
     case "resp": responder(el.dataset.c === "1"); break;
     case "proxima": proxima(); break;
     case "motivo": marcarMotivo(el.dataset.m); break;
@@ -1985,10 +2003,10 @@ function requisitosQuestao(q){
   if (q.extra){
     const v = S.raw.config['vinculo-'+q.id];
     if (!v || v.unidade !== q.unidade) return [];
-    const partes = partesUnidade(q.unidade).map(p => p.id);
-    if (v.inteira === true) return partes;
-    if (Array.isArray(v.partes) && v.partes.every(id => partes.includes(id))) return v.partes;
-    return [];
+    const extras = v.partes || [];
+    if (!Array.isArray(extras) || !extras.every(id=>recortes.has(id))) return [];
+    const unidade = v.inteira ? partesUnidade(q.unidade).map(p=>p.id) : [];
+    return [...new Set([...unidade, ...extras])];
   }
   const vinculo = VINCULOS_CONFERIDOS[q.id];
   return vinculo && vinculo[0] === (q.revisao || 1) ? vinculo.slice(1) : [];
@@ -2071,7 +2089,7 @@ function renderRoteiro(){
     .sort((a,b) => registroParte(b.id).concluidoEm.localeCompare(registroParte(a.id).concluidoEm))[0];
   return `<section class="card sec"><span class="label">Roteiro</span><h2>Continuar estudo</h2>
     ${p ? `<p><b>${p.unidade} · ${esc(unidadeRoteiro(p.unidade).titulo)}</b></p><p>${esc(p.titulo)}</p>
-      <p class="small">${esc(sugestao.motivo)}</p>${registroParte(p.id)?.proximo?`<p>Ponto de parada · ${esc(registroParte(p.id).proximo)}</p>`:''}
+      <p class="small">${esc(sugestao.motivo)}</p>${(registroParte(p.id)?.proximo||registroParte(p.id)?.nota)?`<p>Ponto de parada · ${esc(registroParte(p.id).proximo||registroParte(p.id).nota)}</p>`:''}
       ${botaoParte(p,'Abrir recorte','btn btn-n')}` : '<p>Você percorreu a sequência inicial. Escolha um recorte para retomar.</p>'}</section>
     ${recordar?`<section class="card sec"><h2>Recordação pelo caderno</h2><p>${esc(recordar.verificar)}</p>${botaoParte(recordar,recordar.unidade+' · '+recordar.titulo)}</section>`:''}
     <section class="card sec"><h2>Sequência recomendada</h2><p class="small muted">Escolha uma unidade para estudar no seu ritmo. A marca ✓ indica o estudo que você registrou.</p>${ORDEM_ESTUDO.map(linhaUnidade).join('')}</section>
@@ -2088,7 +2106,7 @@ function abrirUnidade(id, parteId){
     <h2>${esc(u.titulo)}</h2><p class="small">Objetivo da unidade · ${esc(u.recorte)}</p>
     ${u.prerequisitos.length?`<div><b>Antes ajuda saber</b><div class="stack">${u.prerequisitos.map(id=>botaoParte(proximaParte(id),id+' · '+unidadeRoteiro(id).titulo+' · '+estadoEstudo(id))).join('')}</div></div>`:''}
     <div class="stack"><b>Partes do estudo inicial</b>${partes.map(parte=>botaoParte(parte,(estudado(parte.id)?'✓ ':registroParte(parte.id)?'Em estudo · ':'')+parte.titulo,parte.id===p.id?'btn btn-n':'btn btn-s')).join('')}</div>
-    <h3>${esc(p.titulo)}</h3><p class="small">Nesta etapa, concentre-se em ${esc(p.titulo)}.</p>
+    <h3>Parte atual · ${esc(p.titulo)}</h3>
     <p><b>Onde estudar</b><br>${esc(u.fonte)}</p>${link?`<a class="btn btn-o" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Abrir fonte indicada</a>`:''}
     <p class="small">Busca de aula · ${esc(u.busca)}</p><p><b>Recordação pelo caderno</b><br>${esc(p.verificar)}</p>
     ${antigo?`<section class="fund"><b>Seu registro anterior · ${esc(ESTAGIOS_ROTEIRO[antigo.estagio]||id)}</b><p>${esc(antigo.nota)}</p><p>${esc(antigo.proximo)}</p><small>Você pode confirmar abaixo cada parte já percorrida.</small></section>`:''}
@@ -2150,20 +2168,49 @@ function mudarQuestaoExtra(id,campo,valor){
   const doc=S.raw.config['qextra-'+id];if(!doc)return;
   enfileirar('config/'+doc.id,{k:'set',d:{...clone(doc),em:agoraISO(),[campo]:valor}});derivarTudo();render();
 }
+function abrirVinculo(q){
+  if (!q?.extra) return;
+  const vinculo=S.raw.config['vinculo-'+q.id];
+  const unidades=[q.unidade,...ORDEM_ESTUDO,...RESERVA_ESTUDO];
+  const grupos=[...new Set(unidades)].map(id=>{
+    const opcoes=partesUnidade(id).map(p=>
+      `<option value="${p.id}" ${vinculo?.partes?.includes(p.id)?'selected':''}>${esc(p.titulo)}</option>`).join('');
+    return `<optgroup label="${esc(id+' · '+unidadeRoteiro(id).titulo)}">${opcoes}</optgroup>`;
+  });
+  abrirSheet(`<div class="row"><b>Conferir vínculo · ${esc(q.unidade)}</b><button class="btn btn-s btn-sm" data-act="fechar-sheet">Fechar</button></div>
+    <p>${esc(q.enunciado)}</p><p class="small muted">${esc(q.fonte)}</p>
+    <form class="stack" data-form-vinculo="${esc(q.id)}">
+      <label class="stack small">Selecione todos os recortes necessários para responder
+        <select class="sel" multiple size="8" name="partes" aria-label="Recortes exigidos por ${esc(q.id)}">
+          <option value="inteira" ${vinculo?.inteira?'selected':''}>Toda a unidade ${esc(q.unidade)}</option>${grupos.join('')}
+        </select></label>
+      <button class="btn btn-n" type="submit">Confirmar vínculo ao conteúdo</button>
+    </form>`,'Conferir vínculo ao roteiro');
+}
+function gestaoQuestaoExtra(q){
+  const partes=requisitosQuestao(q);
+  return `<div class="extra-item"><p class="small"><b>${esc(q.unidade)} · ${esc(q.id)}</b><br>${esc(q.enunciado)}</p>
+    <p class="small muted">${esc(q.tipo)} · ${esc(q.fonte)}</p>
+    <p class="small">${partes.length?'Requer '+partes.map(id=>esc(id.split('.')[0]+' · '+recortes.get(id).titulo)).join(', '):'Vínculo ao recorte aguardando conferência.'}</p>
+    <button class="btn btn-o" data-act="vinculo-extra" data-id="${esc(q.id)}">Conferir vínculo</button>
+    <label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="habilitada" ${q.em_missoes?'checked':''}>Permitir missões e revisões</label>
+    <label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="ativa" ${q.uso==='treino'?'checked':''}>Disponível no treino</label></div>`;
+}
 function htmlQuestoesProprias(){
   const qs=S.c.q.filter(q=>q.extra);
-  return `<section class="card sec"><div class="sec-h"><span class="label">Treino do que você estudou</span><button class="btn btn-n btn-sm" data-act="novas-questoes">Adicionar questões</button></div><p class="small muted">Escolha a unidade no Roteiro ou filtre o assunto abaixo. Importadas começam no treino livre; podem ser incluídas nas missões depois da conferência.</p>
-    ${qs.length?`<details><summary>Gerenciar ${plural(qs.length,'questão adicionada','questões adicionadas')}</summary>${qs.map(q=>`<div class="extra-item"><p class="small"><b>${esc(q.unidade)} · ${esc(q.id)}</b><br>${esc(q.enunciado.slice(0,150))}</p><p class="small muted">${esc(q.tipo)} · ${esc(q.fonte)}</p><form class="stack" data-form-vinculo="${esc(q.id)}"><label class="stack small">Conteúdo necessário para responder <select class="sel" multiple name="partes" aria-label="Recortes exigidos por ${esc(q.id)}"><option value="inteira" ${S.raw.config['vinculo-'+q.id]?.inteira?'selected':''}>Toda a unidade ${esc(q.unidade)}</option>${partesUnidade(q.unidade).map(p=>`<option value="${p.id}" ${S.raw.config['vinculo-'+q.id]?.partes?.includes(p.id)?'selected':''}>${esc(p.titulo)}</option>`).join('')}</select></label><button class="btn btn-o" type="submit">Confirmar vínculo ao conteúdo</button></form><label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="habilitada" ${q.em_missoes?'checked':''}>Conferi o conteúdo; incluir nas missões e revisões</label><label class="small row"><input type="checkbox" data-extra="${esc(q.id)}" data-campo="ativa" ${q.uso==='treino'?'checked':''}>Disponível no treino</label></div>`).join('')}</details>`:''}</section>`;
+  return `<section class="card sec"><div class="sec-h"><span class="label">Questões importadas</span><button class="btn btn-n btn-sm" data-act="novas-questoes">Adicionar questões</button></div>
+    <p class="small muted">Para praticar uma importada nas missões, confira os recortes exigidos e habilite a questão. O roteiro guarda quais partes você já estudou.</p>
+    ${qs.length?`<details><summary>Gerenciar ${plural(qs.length,'questão adicionada','questões adicionadas')}</summary>${qs.map(gestaoQuestaoExtra).join('')}</details>`:''}</section>`;
 }
 function textoResumoChat(){
   let t=`# Continuidade — Missão Guarda Joinville\nRoadmap v${ROADMAP.versao}; exportado ${agoraISO()}.\nMapa provisório de pré-edital. Anexe também o roadmap completo.\n\n## Registros informados pelo estudante\n`;
   const regs=ROADMAP.unidades.filter(u=>registroUnidade(u.id));
-  if(!regs.length)t+='Ainda não há registros manuais. A ausência de registro não prova ausência de estudo.\n';
+  if(!regs.length)t+='Ainda não há registros no formato anterior. A ausência de registro não prova ausência de estudo.\n';
   for(const u of regs){const r=registroUnidade(u.id);t+=`\n### ${u.id} — ${u.titulo}\n${ESTAGIOS_ROTEIRO[r.estagio]||'Em estudo'}; registro ${r.em}.\n${r.nota||''}\nPróxima ação: ${r.proximo||'não registrada'}\n`;}
   t+='\n## Recortes informados\n';
   for(const p of recortes.values()){
     const r=registroParte(p.id);
-    if(r)t+=`- ${p.unidade} · ${p.titulo} · ${r.concluidoEm?'Estudo inicial realizado':'Em estudo'}\n  ${r.nota}\n  Próxima ação: ${r.proximo}\n`;
+    if(r)t+=`- ${p.unidade} · ${p.titulo} · ${r.concluidoEm?'Estudo inicial realizado':'Em estudo'}\n  ${r.nota||''}\n  Próxima ação: ${r.proximo||'não registrada'}\n`;
   }
   t+='\n## Tentativas no app por unidade\nAs unidades podem compartilhar questões relacionadas. Não somar linhas como cobertura total. Consulta e ajuda externa não são medidas automaticamente.\n';
   for(const u of ROADMAP.unidades){const qs=questoesUnidade(u.id),es=qs.map(q=>S.est[q.id]).filter(e=>e?.tent?.length);if(!es.length)continue;const nt=es.reduce((a,e)=>a+e.tent.length,0),ac=es.filter(e=>e.tent[0].ok).length;t+=`- ${u.id}: ${es.length} itens diferentes; ${nt} tentativas registradas; ${ac}/${es.length} acertos na primeira tentativa registrada.\n`;}
@@ -2180,6 +2227,7 @@ document.addEventListener('click',ev=>{
   const b=ev.target.closest('[data-act]');if(!b)return;
   switch(b.dataset.act){
     case 'unidade':abrirUnidade(b.dataset.id,b.dataset.parte);break;
+    case 'vinculo-extra':abrirVinculo(Q(b.dataset.id));break;
     case 'liberar-contato':{
       liberarContato(Q(b.dataset.id));
       const p=recortes.get(b.dataset.parte); abrirUnidade(p.unidade,p.id); render();break;
@@ -2214,9 +2262,9 @@ document.addEventListener('submit',ev=>{
     const q=Q(ev.target.dataset.formVinculo); if(!q?.extra)return;
     const escolha=new FormData(ev.target).getAll('partes');
     const id='vinculo-'+q.id, inteira=escolha.includes('inteira');
-    const partes=inteira?[]:partesUnidade(q.unidade).filter(p=>escolha.includes(p.id)).map(p=>p.id);
+    const partes=escolha.filter(id=>recortes.has(id));
     enfileirar('config/'+id,{k:'set',d:{id,em:agoraISO(),unidade:q.unidade,inteira,partes}});
-    render();toast(inteira||partes.length?'Vínculo confirmado.':'Questão aguardando conferência.');return;
+    fecharSheet();render();toast(inteira||partes.length?'Vínculo confirmado.':'Questão aguardando conferência.');return;
   }
   if(ev.target.id!=='form-estudo')return;
   ev.preventDefault();
