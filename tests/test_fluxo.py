@@ -26,6 +26,8 @@ class SupabaseLocal:
         url = urlsplit(req.url)
         if req.url == "https://app.test/":
             return route.fulfill(path=HTML, content_type="text/html")
+        if url.hostname == "app.test" and url.path in ("/piloto/catalogo.js", "/piloto/roteiro.js"):
+            return route.fulfill(path=HTML.parent / url.path.lstrip("/"), content_type="application/javascript")
         if url.path == "/auth/v1/token":
             user = {"id": UID, "email": "aluno@example.test"}
             exp = int(time.time()) + 3600
@@ -53,7 +55,7 @@ class SupabaseLocal:
         return route.fulfill(json=rows)
 
 
-class Fluxo(unittest.TestCase):
+class Navegador(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pw = sync_playwright().start()
@@ -96,6 +98,8 @@ class Fluxo(unittest.TestCase):
           render();
         }""", list(partes))
 
+
+class Fluxo(Navegador):
     def test_01_sequencia_continuidade_legado(self):
         p = self.page
         self.assertEqual(p.evaluate("S.c.baseQ.length"), 239)

@@ -2,7 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "git": {
     "deploymentEnabled": {
-      "codex/roteiro-pratica-por-recorte": false
+      "codex/roteiro-pratica-por-recorte": false,
+      "codex/piloto-roteiro": false
     }
   }
 }
