@@ -288,6 +288,8 @@ class Piloto(Navegador):
                 expect(p.locator('#sheet')).to_contain_text("Prática imediata")
                 if unidade=="M02":
                     self.assertEqual(set(r["criterios"]),{"limite","inversa"})
+                # A última situação inédita deve continuar disponível em outra data.
+                p.clock.set_fixed_time((date.fromisoformat(r["diaEstudo"])+timedelta(days=3)).isoformat()+"T12:00:00")
                 self.acao("retomar")
                 if unidade=="G01":
                     self.acao("memoria","anotada")
@@ -318,6 +320,7 @@ class Piloto(Navegador):
         r=self.ultimo("G01")["resultado"]
         self.assertEqual((r["atividade"],r["criterios"],r["memoria"]),("P",{},"preservada"))
         self.assertFalse(self.page.evaluate("atividadeConhecida('G01','V')"))
+        self.page.clock.set_fixed_time((date.fromisoformat(r["diaEstudo"])+timedelta(days=3)).isoformat()+"T12:00:00")
         self.acao("retomar")
         self.assertEqual(self.ultimo("G01")["ponto"]["atividade"],"V")
 
@@ -344,3 +347,220 @@ class Piloto(Navegador):
         }""")
         self.assertEqual(p.evaluate("registrosGuia('J00').filter(d=>d.tipo==='resultado').length"),1)
         self.assertEqual(p.evaluate("registrosGuia('J00').filter(d=>d.tipo==='exposicao').length"),1)
+
+    def iniciar_aplicacao(self, unidade):
+        self.abrir(unidade)
+        self.page.get_by_text("Já fiz ou vi esta atividade",exact=True).click()
+        self.acao("papel")
+        self.acao("avancar","B")
+
+    def verificar_conflito_da_conta(self, inversa):
+        primeiro=self.page
+        segundo=self.aparelho(celular=False)
+        for cliente,hora in ((primeiro,"10:00"),(segundo,"10:05")):
+            self.page=cliente
+            cliente.clock.set_fixed_time(f"2026-12-05T{hora}:00")
+            cliente.context.route("**/rest/v1/**",lambda rota:rota.abort())
+            cliente.evaluate("ir('roteiro')")
+            self.iniciar_aplicacao("M01")
+            self.preparar()
+            if cliente==primeiro:
+                self.avaliar(calculo="rever")
+                self.acao("conta","ok")
+                expect(cliente.get_by_role("button",name="Ver próximo passo no roteiro")).to_be_visible()
+            else:
+                self.avaliar(inteiro="rever")
+        for cliente in ((segundo,primeiro) if inversa else (primeiro,segundo)):
+            cliente.context.unroute("**/rest/v1/**")
+            cliente.evaluate("flush()")
+            cliente.wait_for_function("!Object.keys(S.outbox).length")
+        for cliente in (primeiro,segundo):
+            cliente.evaluate("sincronizar()")
+        # Também verificar a leitura do backup em um terceiro navegador.
+        segundo.evaluate("exportar()")
+        backup=json.loads(segundo.locator("#export-txt").input_value())
+        segundo.evaluate("mostrarGuia('M01')")
+        docs=[d for d in backup["dados"]["config"].values() if d.get("atividade")=="B"]
+        resultados=[d for d in docs if d["tipo"]=="resultado"]
+        self.assertEqual(len(resultados),2)
+        self.assertEqual(sum(d["tipo"]=="ajuste" for d in docs),1)
+        self.backend=SupabaseLocal()
+        novo=self.aparelho()
+        novo.evaluate("b=>aplicarImportacao(b)",backup)
+        novo.evaluate("ir('roteiro')")
+        self.page=novo
+        self.sugerido().click()
+        for cliente in (primeiro,segundo,novo):
+            with self.subTest(cliente=cliente==novo,ordem_inversa=inversa):
+                expect(cliente.locator("#sheet").get_by_role("button",name="Tentar outra situação")).to_be_visible(timeout=1000)
+                expect(cliente.locator("#sheet p").filter(has_text="três caixas").first).to_be_visible()
+                self.assertEqual(cliente.evaluate("tentativasGuia('M01').at(-1).resultado.criterios.inteiro"),"rever")
+        ajuste=next(d for d in docs if d["tipo"]=="ajuste")
+        self.assertEqual(ajuste["resultadoId"],next(d["id"] for d in resultados if d["destino"]=="conta"))
+        # Um backup da primeira edição pode ter o ajuste sem associação explícita.
+        del ajuste["resultadoId"]
+        conta=next(d for d in resultados if d["destino"]=="conta")
+        config=backup["dados"]["config"]
+        del config[ajuste["id"]]
+        ajuste["id"]=conta["id"].replace("guia-resultado-", "guia-ajuste-").rsplit("-",1)[0]+f'-{ajuste["seq"]}'
+        config[ajuste["id"]]=ajuste
+        for situacao,botao in (("conceito","Tentar outra situação"),("conta ambígua","Conferi e corrigi a conta"),("conta única","Ver próximo passo no roteiro")):
+            self.backend=SupabaseLocal()
+            legado=self.aparelho()
+            if situacao=="conta ambígua":
+                conta["em"]="2026-12-05T11:00:00.000Z"
+            if situacao=="conta única":
+                outro=next(d for d in resultados if d["destino"]!="conta")
+                del config[outro["id"]]
+            legado.evaluate("b=>aplicarImportacao(b)",backup)
+            legado.evaluate("abrirGuia('M01','manual')")
+            expect(legado.locator("#sheet").get_by_role("button",name=botao)).to_be_visible()
+
+    def test_ajuste_offline_ordem_direta(self):
+        self.verificar_conflito_da_conta(False)
+
+    def test_ajuste_offline_ordem_inversa(self):
+        self.verificar_conflito_da_conta(True)
+
+    def test_reforco_dos_cartoes(self):
+        self.iniciar_aplicacao("M01")
+        self.preparar()
+        self.avaliar(calculo="rever")
+        self.acao("conta","duvida")
+        guia=self.page.locator("#sheet")
+        expect(guia.locator("p").filter(has_text="cinco grupos").first).to_be_visible(timeout=1000)
+        expect(guia).not_to_contain_text("18 pontos")
+        expect(guia).not_to_contain_text("Restam 36. Dois terços são 24")
+
+    def test_reforco_da_subdivisao(self):
+        self.iniciar_aplicacao("J00")
+        self.preparar()
+        self.avaliar(endereco="rever")
+        guia=self.page.locator("#sheet")
+        expect(guia.locator("p").filter(has_text="No art. 12").first).to_be_visible(timeout=1000)
+        expect(guia).not_to_contain_text("escolaridade")
+        expect(guia).not_to_contain_text("O caput exige capacitação específica")
+
+    def test_pendencia_da_tarifa_apos_equipamentos(self):
+        self.page.clock.set_fixed_time("2026-12-05T12:00:00")
+        self.iniciar_aplicacao("M02")
+        self.preparar()
+        self.avaliar()
+        self.acao("retomar")
+        self.preparar()
+        self.avaliar(limite="duvida")
+        expect(self.page.locator("#sheet")).to_contain_text("Compare o preço total")
+        self.acao("avancar","V")
+        self.preparar()
+        self.avaliar()
+        self.assertEqual(self.ultimo("M02")["resultado"]["criterios"],{"direta":"sim","inversa":"sim"})
+        verificar="Verificar a parcela fixa da tarifa"
+        self.acao("seguir")
+        rota=self.page.locator("#view")
+        expect(rota.get_by_role("button",name=verificar)).to_be_visible(timeout=1000)
+        self.page.reload()
+        self.abrir("M02")
+        expect(self.page.locator("#sheet").get_by_role("button",name=verificar)).to_be_visible()
+        self.pausa()
+        self.page.clock.set_fixed_time("2026-12-08T12:00:00")
+        rota.get_by_role("button",name=verificar).click()
+        self.pausa()
+        rota.get_by_role("button",name=verificar).click()
+        expect(self.page.locator("#sheet")).not_to_contain_text("O preço passa de R$ 14")
+        self.preparar()
+        self.avaliar()
+        r=self.ultimo("M02")["resultado"]
+        self.assertEqual(r["criterios"],{"limite":"sim"})
+        self.assertEqual((r["conhecida"],r["intervalo"],r["evidencia"]),(False,3,"recuperação observada"))
+        self.acao("seguir")
+        expect(rota.get_by_role("button",name=verificar)).to_have_count(0)
+        self.page.reload()
+        self.abrir("M02")
+        expect(self.page.locator("#sheet").get_by_role("button",name=verificar)).to_have_count(0)
+
+    def test_preserva_ultima_inedita_ate_outro_dia(self):
+        p=self.page
+        p.clock.set_fixed_time("2026-12-05T12:00:00")
+        self.iniciar_aplicacao("M01")
+        self.preparar()
+        self.avaliar()
+        for _ in range(2):
+            self.acao("retomar")
+            self.preparar()
+            self.avaliar()
+        self.assertTrue(self.ultimo("M01")["resultado"]["conhecida"])
+        expect(p.locator("#sheet")).to_contain_text("prática conhecida")
+        self.acao("seguir")
+        p.clock.set_fixed_time("2026-12-08T12:00:00")
+        p.evaluate("render()")
+        p.locator('#view [data-guia="retomar"]').click()
+        self.assertEqual(self.ultimo("M01")["ponto"]["atividade"],"V")
+        self.preparar()
+        self.avaliar()
+        r=self.ultimo("M01")["resultado"]
+        self.assertEqual((r["intervalo"],r["conhecida"],r["evidencia"]),(3,False,"recuperação observada"))
+
+    def test_reforcos_de_retomada_e_variante_na_tela(self):
+        casos=[
+            ("M01","equivalencia","quatro quartos iguais","8 de 12 partes"),
+            ("J00","endereco","No art. 14","No art. 11"),
+            ("G01","dispositivo","segurança escolar na lista","estudo de impacto no art. 5º"),
+            ("M02","inversa","Nos carrinhos","No lote das máquinas"),
+        ]
+        for unidade,criterio,reforco_r,reforco_v in casos:
+            with self.subTest(unidade=unidade):
+                self.iniciar_aplicacao(unidade)
+                self.preparar()
+                self.avaliar()
+                self.acao("retomar")
+                for etapa,orientacao in (("R",reforco_r),("V",reforco_v)):
+                    if unidade=="G01":
+                        self.acao("memoria","anotada")
+                    self.preparar()
+                    self.avaliar(**{criterio:"rever"})
+                    guia=self.page.locator("#sheet")
+                    expect(guia.locator("section > p").filter(has_text=orientacao)).to_be_visible()
+                    if etapa=="R":
+                        solucao=self.page.evaluate("u=>GUIAS[u].atividades.V.correcao",unidade)
+                        expect(guia).not_to_contain_text(solucao)
+                        self.acao("avancar","V")
+                self.pausa()
+
+    def test_tarifa_com_pista_ou_conhecida_fica_em_aberto(self):
+        self.iniciar_aplicacao("M02")
+        self.preparar()
+        self.avaliar()
+        self.acao("retomar")
+        self.preparar()
+        self.avaliar(limite="rever")
+        self.acao("tarifa")
+        self.acao("pista")
+        for conhecida in (False,True):
+            self.preparar()
+            self.avaliar()
+            r=self.ultimo("M02")["resultado"]
+            self.assertEqual(r["conhecida"],conhecida)
+            self.assertEqual(r["criterios"],{"limite":"sim"})
+            expect(self.page.locator("#sheet")).to_contain_text("Parcela fixa da tarifa · a retomar")
+            if not conhecida:
+                self.acao("tarifa")
+                expect(self.page.locator("#sheet")).to_contain_text("prática conhecida")
+        self.acao("alternar")
+        self.pausa()
+        expect(self.page.locator("#view").get_by_role("button",name="Rever a tarifa no caderno")).to_be_visible()
+
+    def test_reforco_imediato_pode_usar_a_reserva(self):
+        self.iniciar_aplicacao("M01")
+        self.preparar()
+        self.avaliar()
+        self.acao("retomar")
+        self.preparar()
+        self.avaliar()
+        self.acao("retomar")
+        expect(self.page.locator("#sheet")).to_contain_text("fica guardada para outro dia")
+        self.preparar()
+        self.avaliar(inteiro="duvida")
+        self.acao("avancar","V")
+        expect(self.page.locator("#sheet")).to_contain_text("54 talões")
+        expect(self.page.locator("#sheet")).not_to_contain_text("Você já viu esta atividade")
+        self.assertFalse(self.ultimo("M01")["ponto"]["conhecida"])

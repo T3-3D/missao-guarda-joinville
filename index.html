@@ -857,6 +857,7 @@ async function sincronizar(){
     S.meta.ultimoPull=inicio;S.meta.ultimoFull=inicio;
     S.meta.duracaoCompleta={ms:Math.round(performance.now()-start),docs:COLECOES.reduce((n,col)=>n+Object.keys(remote[col]).length,0),em:inicio};
     S.conectado=true;CLOUD.error='';salvarLocal();renderSeguro();
+    if (typeof atualizarGuiaAberto==='function') atualizarGuiaAberto();
     setSync(Object.keys(S.outbox).length?'salvando':'ok');
   }catch(e){if(cloudCurrent(context))tratarErroDb(e);}
   finally{if(cloudCurrent(context)){sincronizando=false;if(Object.keys(S.outbox).length)flushLogo(100);}}
@@ -2107,6 +2108,7 @@ function renderRoteiro(){
       <p class="small">${esc(guias.antiga?.u.id===p.unidade?'Ponto de parada da unidade · '+guias.antiga.r.proximo:p.id===sugestao?.parte.id?sugestao.motivo:'Volte ao recorte guardado antes do guia.')}</p>${(registroParte(p.id)?.proximo||registroParte(p.id)?.nota)?`<p>Ponto de parada · ${esc(registroParte(p.id).proximo||registroParte(p.id).nota)}</p>`:''}
       ${botaoParte(p,'Abrir recorte','btn btn-n')}` : '<p>Você percorreu a sequência inicial. Escolha um recorte para retomar.</p>'}</section>
     ${guias.suspensa?botaoGuia('abrir','Retomar consulta pendente · '+guias.suspensa.unidade,guias.suspensa.unidade,guias.curto?'curto':'manual'):''}
+    ${typeof chamadaTarifa==='function'?chamadaTarifa():''}
     ${guias.revisao?botaoGuia('retomar','Retomada breve no caderno · '+GUIAS[guias.revisao].titulo,guias.revisao):''}
     ${!guias.revisao && recordar?`<section class="card sec"><h2>Recordação pelo caderno</h2><p>${esc(recordar.verificar)}</p>${botaoParte(recordar,recordar.unidade+' · '+recordar.titulo)}</section>`:''}
     <section class="card sec"><h2>Sequência recomendada</h2><p class="small muted">Escolha uma unidade para estudar no seu ritmo. A marca ✓ indica o estudo que você registrou.</p>${ORDEM_ESTUDO.map(linhaUnidade).join('')}</section>

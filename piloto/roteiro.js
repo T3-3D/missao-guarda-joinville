@@ -1,6 +1,6 @@
 // Uma tentativa lógica por atividade, edição e rodada. Cada aparelho conserva a
 // sua observação. A ordem usada para retomar é a mesma na leitura e no restauro.
-const NOMES_ETAPAS = {A:'Entrada', B:'Aplicação', R:'Retomada', V:'Outra situação', P:'Recordação do princípio'};
+const NOMES_ETAPAS = {A:'Entrada', B:'Aplicação', R:'Retomada', V:'Outra situação', P:'Recordação do princípio', T:'Parcela fixa da tarifa'};
 
 function registrosGuia(unidade){
   return Object.values(S.raw.config).filter(d => d?.id?.startsWith?.('guia-') &&
@@ -13,10 +13,19 @@ function tentativasGuia(unidade){
   const tentativas = new Map();
   for (const d of registrosGuia(unidade)){
     if (d.versao !== GUIAS[unidade].versao || !Object.hasOwn(NOMES_ETAPAS,d.atividade)) continue;
-    const t = tentativas.get(d.tentativa) || {};
+    const t = tentativas.get(d.tentativa) || {ajustes:[], totalResultados:0};
+    tentativas.set(d.tentativa,t);
+    if (d.tipo==='ajuste'){t.ajustes.push(d);continue;}
+    if (d.tipo==='resultado') t.totalResultados++;
     const atual = t[d.tipo];
     if (!atual || d.seq > atual.seq || (d.seq === atual.seq && ordemGuia(d,atual)>0)) t[d.tipo] = d;
-    tentativas.set(d.tentativa,t);
+  }
+  for (const t of tentativas.values()){
+    const r=t.resultado;
+    if (r?.destino!=='conta') continue;
+    // Uma cópia antiga sem vínculo só é inequívoca com uma única resposta.
+    t.ajuste=t.ajustes.filter(a=>a.resultadoId ? a.resultadoId===r.id :
+      t.totalResultados===1 && a.seq===r.seq+1).sort(ordemGuia).at(-1);
   }
   return [...tentativas.values()].filter(t=>t.ponto).sort((a,b)=>
     a.ponto.ordem-b.ponto.ordem || a.ponto.inicio.localeCompare(b.ponto.inicio) ||
@@ -26,7 +35,8 @@ function atividadeConhecida(unidade, atividade){
   return registrosGuia(unidade).some(d=>d.atividade===atividade && (d.tipo==='exposicao' || d.tipo==='resultado'));
 }
 function gravarGuia(p, tipo, campos={}){
-  const seq=p.seq+1, id=`guia-${tipo}-${p.tentativa}-${S.meta.dev}-${seq}`;
+  const seq=p.seq+1;
+  const id=tipo==='ajuste'?`guia-ajuste-${p.id}-${S.meta.dev}`:`guia-${tipo}-${p.tentativa}-${S.meta.dev}-${seq}`;
   if (S.raw.config[id]) return S.raw.config[id];
   const doc={...p,...campos,id,tipo,seq,em:agoraISO()};
   enfileirar('config/'+id,{k:'set',d:doc});
@@ -35,6 +45,25 @@ function gravarGuia(p, tipo, campos={}){
 function ultimoEstudoGuia(unidade){
   const estudos=tentativasGuia(unidade).map(t=>t.resultado).filter(r=>r?.diaEstudo);
   return estudos.sort((a,b)=>a.diaEstudo.localeCompare(b.diaEstudo)||ordemGuia(a,b)).at(-1);
+}
+function tarifaPendente(){
+  let pendente=false;
+  for (const t of tentativasGuia('M02')){
+    const r=t.resultado, limite=r?.criterios?.limite;
+    if (limite==='rever' || limite==='duvida') pendente=true;
+    if (limite==='sim' && r.origem==='caderno' && r.ajuda==='nenhuma' && !r.conhecida) pendente=false;
+  }
+  return pendente;
+}
+function chamadaTarifa(){
+  if (!tarifaPendente()) return '';
+  const t=tentativasGuia('M02').at(-1);
+  const conhecida=atividadeConhecida('M02','T') && (t.resultado || t.ponto.conhecida);
+  const rotulo=conhecida?'Rever a tarifa no caderno':'Verificar a parcela fixa da tarifa';
+  const botao=t.resultado || t.ponto.atividade==='T' ? botaoGuia('tarifa',rotulo,'M02') :
+    'Conclua primeiro a atividade em andamento.';
+  return `<div class="fund"><p>Parcela fixa da tarifa · a retomar.</p>
+    ${conhecida?'<p>A situação do estacionamento já foi vista. Você pode refazê-la. O critério fica em aberto para um exemplo inédito.</p>':''}${botao}</div>`;
 }
 function passoSeguinteGuia(t){
   if (!t) return 'A';
@@ -138,9 +167,11 @@ function destinoResultado(p,origem,criterios,calculo,ajuda,memoria){
   if (origem==='exemplo' || (origem!=='caderno' && p.atividade==='A')) return 'B';
   const dificuldade=Object.values(criterios).some(v=>v!=='sim');
   const independente=origem==='caderno' && !p.conhecida && ajuda==='nenhuma';
+  if (p.atividade==='T' && (!independente || dificuldade)) return 'aberta';
   if (p.atividade==='A') return dificuldade||calculo==='rever'?'reparo':'B';
   if (dificuldade) return p.atividade==='V'||atividadeConhecida(p.unidade,'V')?'aberta':'reparo';
   if (calculo==='rever') return 'conta';
+  if (p.finalidade==='pratica conhecida' && origem==='caderno') return 'seguir';
   if (!independente) return atividadeConhecida(p.unidade,'V')||p.atividade==='V'?'aberta':'V';
   return 'seguir';
 }
@@ -171,6 +202,7 @@ const DICAS_GUIA={
   G01:'Leia as aberturas dos arts. 2º a 5º antes de escolher a categoria.'
 };
 function pistaGuia(p){
+  if (p.atividade==='T') return 'Separe a taxa de entrada do valor cobrado pelas horas de estacionamento.';
   const dica=DICAS_GUIA[p.unidade];
   return typeof dica==='string'?dica:dica[p.atividade];
 }
@@ -188,7 +220,9 @@ function telaTarefaGuia(p){
   if (p.fase==='exemplo') return `<h3>Exemplo para estudar</h3><p>${esc(g.exemplo)}</p>${materialGuia(p)}${b('fim-exemplo','Fechei o exemplo · seguir para a aplicação','','btn btn-n')}`;
   const perguntas=p.memoriaAntes?a.perguntas.slice(1):a.perguntas;
   return `<p class="small muted">${a.artigos.length?'Use a lei aberta para esta consulta.':'Use caderno e lápis. Mostre o raciocínio antes de conferir.'}
-    ${p.unidade==='M02'?'Considere equipes e máquinas de mesmo rendimento, sem esperas. Faça uma previsão antes de calcular.':''}</p>
+    ${p.unidade==='M02' && p.atividade!=='T'?'Considere equipes e máquinas de mesmo rendimento, sem esperas. Faça uma previsão antes de calcular.':''}
+    ${p.finalidade==='pratica conhecida'?'Você já viu esta atividade. A próxima situação inédita fica guardada para outro dia.':''}
+    ${p.finalidade==='variantes esgotadas'?'As duas situações de retomada já foram vistas. Você pode refazer esta no caderno.':''}</p>
     ${perguntas.map(q=>`<p>${esc(q)}</p>`).join('')}
     ${p.atividade==='A'?'<p class="small muted">Com dez minutos, faça a entrada e sua conferência. A aplicação pode ficar para depois.</p>':''}
     ${a.artigos.length?materialGuia(p):''}
@@ -229,24 +263,18 @@ function treinoDoGuia(unidade){
       requisitosQuestao(q).some(id=>GUIAS[unidade].partes.includes(id))?q:null;
   }).filter(Boolean);
 }
-function observacoesGuia(r){
+function observacoesGuia(r,ajuste){
   const criterios=Object.entries(r.criterios).map(([key,v])=>
     `<li>${esc(criteriosAtividade(r)[key])} · ${v==='sim'?esc(r.evidencia):v==='duvida'?'ainda tenho dúvida':'a retomar'}</li>`).join('');
   return `${criterios?`<ul>${criterios}</ul>`:''}
     ${r.memoria?`<p>${r.memoriaAntes==='assistida'?'Lembrança com consulta':'Recordação com a lei fechada'} · ${esc(r.memoria)}.</p>`:''}
-    ${r.calculo?`<p>Cálculo · ${r.calculo==='sim'?'conferido':'rever a operação'}.</p>`:''}
+    ${r.calculo?`<p>Cálculo · ${ajuste?.calculo==='ok'?'corrigido na conferência':r.calculo==='sim'?'conferido':'rever a operação'}.</p>`:''}
     ${r.consulta==='prevista'?'<p>Consulta à lei prevista na atividade.</p>':''}
-    ${r.intervalo!==null && r.finalidade==='retomada'?`<p>${r.intervalo===0?'Prática imediata · mesmo dia do último estudo':plural(r.intervalo,'dia','dias')+' desde o último estudo registrado'}.</p>`:''}`;
+    ${r.intervalo!==null && r.finalidade!=='estudo'?`<p>${r.intervalo===0?'Prática imediata · mesmo dia do último estudo':plural(r.intervalo,'dia','dias')+' desde o último estudo registrado'}.</p>`:''}`;
 }
 function motivoReparo(r){
-  const g=GUIAS[r.unidade];
-  const key=Object.keys(r.criterios).find(k=>r.criterios[k]!=='sim');
-  if (!key && r.calculo==='rever') return g.operacao;
-  if (r.atividade==='B' && r.unidade==='M01' && key==='inteiro') return g.atividades.B.decisao.at(-1);
-  if (r.atividade==='B' && r.unidade==='G01') return g.atividades.B.decisao.at(-1);
-  if (r.atividade==='B' && r.unidade==='M02' && key==='direta') return 'Fixe o ritmo por minuto. Verifique o que aumenta quando o equipamento trabalha mais minutos.';
-  if (r.atividade==='B' && r.unidade==='J00' && key!=='endereco') return g.atividades.B.decisao.at(-1);
-  return g.reparos[key]||g.exemplo;
+  const criterio=Object.keys(r.criterios).find(k=>r.criterios[k]!=='sim') || (r.calculo==='rever'?'calculo':'');
+  return GUIAS[r.unidade].atividades[r.atividade].reparos?.[criterio] || '';
 }
 function memoriaAnteriorGuia(){
   const anterior=tentativasGuia('G01').map(t=>t.resultado).filter(r=>r?.memoria).at(-1);
@@ -275,12 +303,14 @@ function telaResultadoGuia(t){
   } else {
     texto=destino==='aberta'?'Habilidade em aberto. Guarde a explicação para o reencontro.':'Estudo registrado. A próxima retomada pode ser feita em outra data.';
     if (t.ajuste?.calculo==='ok') texto+=' A operação foi reconferida com a solução disponível.';
+    else if (destino==='aberta' && motivoReparo(r)) texto+=' '+motivoReparo(r);
   }
   if (!acao) acao=b('seguir','Ver próximo passo no roteiro','','btn btn-n');
   if (destino==='aberta') acao+=b('alternar','Estudar outra matéria');
   const detalhe=g.atividades[r.atividade];
   return `<h3>${r.origem==='papel'?'Estudo autoconferido':r.origem==='vista'?'Exposição registrada':'Registro do caderno'}</h3>
-    ${observacoesGuia(r)}${unidade==='G01' && !r.memoria?memoriaAnteriorGuia():''}<p>${esc(texto)}</p>${destino==='reparo'?materialGuia(r):''}${acao}
+    ${observacoesGuia(r,t.ajuste)}${unidade==='G01' && !r.memoria?memoriaAnteriorGuia():''}<p>${esc(texto)}</p>${destino==='reparo'?materialGuia(r):''}${acao}
+    ${unidade==='M02'?chamadaTarifa():''}
     ${t.exposicao?`<details class="fund" ${t.exposicao.aposResultado?'open':''}><summary>Reabrir explicação desta atividade</summary>
       <p>${esc(detalhe.correcao)}</p>${(detalhe.decisao||[]).map(s=>`<p>${esc(s)}</p>`).join('')} ${materialGuia(r)}</details>`:b('explicacao','Consultar explicação desta atividade')}
     ${['seguir','aberta'].includes(destino)?b('retomar',retomarSomentePrincipio(r)?'Retomar só a lembrança do princípio':'Voltar a praticar esta habilidade'):''}
@@ -297,7 +327,11 @@ function mostrarGuia(unidade){
     <div class="row"><span class="label">${unidade} · Caderno</span><button class="btn btn-s btn-sm" data-act="fechar-sheet">Pausar e fechar</button></div>
     <h2>${esc(guia.titulo)}</h2><p class="chip">${etapa}${conhecida}</p>${conteudo}</section>`,guia.titulo);
 }
-function marcaGuia(t){ return [t.ponto.id,t.exposicao?.id,t.resultado?.id,t.ajuste?.id].join('/'); }
+function marcaGuia(t){ return [t.ponto.id,t.exposicao?.id,t.resultado?.id,t.ajuste?.id,t.ponto.unidade==='M02' && tarifaPendente()].join('/'); }
+function atualizarGuiaAberto(){
+  const tela=document.querySelector('#sheet [data-guia-tentativa]');
+  if (tela) conferirTelaGuia(tela);
+}
 function outraMateria(p){
   const proxima=Object.keys(GUIAS).find(u=>u!==p.unidade && !tentativasGuia(u).length &&
     !(p.fase==='sem-fonte' && GUIAS[u].atividades.A.artigos.length));
@@ -315,14 +349,23 @@ function abrirPrincipal(retorno){
   const p=retornoGuia(retorno);
   if (p) abrirUnidade(p.unidade,p.id);
 }
-function retomarGuia(unidade){
+function retomarGuia(unidade,tarifa=false){
   const ultima=tentativasGuia(unidade).at(-1);
-  if (!ultima?.resultado){ abrirGuia(unidade,'manual');return; }
-  const etapa=retomarSomentePrincipio(ultima.resultado)?'P':['R','V'].find(k=>!atividadeConhecida(unidade,k)) || 'R';
+  if (!ultima){ abrirGuia(unidade,'manual');return; }
+  if (!ultima.resultado){ mostrarGuia(unidade);return; }
+  const ineditas=['R','V'].filter(k=>!atividadeConhecida(unidade,k));
+  let etapa=ineditas[0] || 'R', finalidade='retomada';
+  if (tarifa) etapa='T';
+  else if (retomarSomentePrincipio(ultima.resultado)) etapa='P';
+  else if (!ineditas.length) finalidade='variantes esgotadas';
+  else if (ineditas.length===1 && ultimoEstudoGuia(unidade)?.diaEstudo===hoje() && passoSeguinteGuia(ultima)==='seguir'){
+    etapa=ineditas[0]==='V'?'R':'V';
+    finalidade='pratica conhecida';
+  }
   const nav=navegacaoGuia(continuarEstudo()?.parte);
   const modo=nav.curto?'curto':'manual', retorno=nav.retorno?.id||'';
   registrarModoGuia(modo,retorno);
-  iniciarAtividade(unidade,etapa,modo,retorno,'retomada');
+  iniciarAtividade(unidade,etapa,modo,retorno,finalidade);
   mostrarGuia(unidade);
 }
 function conferirTelaGuia(el){
@@ -345,6 +388,7 @@ document.addEventListener('click',ev=>{
   if (acao==='sequencia'){ abrirGuia(unidade,'curto');return; }
   if (acao==='principal'){ abrirPrincipal(valor);return; }
   if (acao==='retomar'){ retomarGuia(unidade);return; }
+  if (acao==='tarifa'){ if (unidade==='M02' && tarifaPendente()) retomarGuia(unidade,true);return; }
   const t=conferirTelaGuia(el); if (!t) return;
   const p=t.ponto;
   switch(acao){
@@ -361,8 +405,8 @@ document.addEventListener('click',ev=>{
     case 'vista': case 'papel':
       gravarGuia(p,'exposicao',{solucaoVista:true,declarada:true});
       salvarResultado(p,acao,{},'',acao==='papel'?'autoconferido':'solucao');break;
-    case 'conta': gravarGuia(t.resultado,'ajuste',{calculo:valor});break;
-    case 'avancar': iniciarAtividade(unidade,valor,p.percurso,p.retorno,p.finalidade);break;
+    case 'conta': gravarGuia(t.resultado,'ajuste',{resultadoId:t.resultado.id,calculo:valor});break;
+    case 'avancar': iniciarAtividade(unidade,valor,p.percurso,p.retorno,p.finalidade==='estudo'?'estudo':'retomada');break;
     case 'seguir':
       fecharSheet();ir('roteiro');return;
     case 'praticar': {
