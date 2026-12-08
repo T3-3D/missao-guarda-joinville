@@ -124,6 +124,71 @@ class Fluxo(unittest.TestCase):
         self.assertEqual(p.evaluate("continuarEstudo().parte.unidade"), "M01")
         self.assertEqual(p.evaluate("registroUnidade('P01').nota"), "Caderno antigo")
 
+    def test_j00_da_leitura_ate_a_revisao_do_mesmo_erro(self):
+        p = self.page
+        p.clock.set_fixed_time("2026-12-07T15:00:00Z")
+        p.locator('.aba[data-go="roteiro"]').click()
+        p.locator('#view [data-act="unidade"][data-id="J00"]:not([data-parte])').click()
+        ficha = p.get_by_role("dialog")
+        expect(ficha.get_by_text("Tarefa", exact=True)).to_be_visible()
+        expect(ficha).to_contain_text("idade mínima")
+        ficha.get_by_text("Ler trecho no app", exact=True).click()
+        expect(ficha.locator("details[open]")).to_contain_text("Art. 10.")
+        expect(ficha.locator("details[open]")).to_contain_text("Parágrafo único.")
+        expect(ficha.get_by_role("button", name="Praticar este recorte (0)")).to_be_disabled()
+        ficha.get_by_role("button", name="Confirmar estudo inicial deste recorte").click()
+        pratica = ficha.get_by_role("button", name="Praticar este recorte (1)")
+        expect(pratica).to_be_in_viewport()
+        pratica.click()
+        enunciado = p.locator("#player .enun").inner_text()
+        self.assertEqual(p.evaluate("S.sessao.atual"), "l13022-22")
+        p.locator('#player [data-act="sel"][data-l="A"]').click()
+        p.get_by_role("button", name="Estou na dúvida").click()
+        expect(p.get_by_role("heading", name="Errado")).to_be_visible()
+        expect(p.locator("#player .fb")).to_contain_text("Volta para revisão amanhã")
+        p.get_by_role("button", name="Concluir", exact=True).click()
+        p.get_by_role("button", name="Voltar ao início").click()
+        p.locator('.aba[data-go="erros"]').click()
+        expect(p.locator('#view [data-act="eabrir"] .qtxt')).to_have_text(enunciado)
+        expect(p.get_by_role("button", name="Nada vence hoje")).to_be_disabled()
+        p.wait_for_function("Object.keys(S.outbox).length === 0")
+
+        p.clock.set_fixed_time("2026-12-08T15:00:00Z")
+        p.reload()
+        p.wait_for_function("S.sync === 'ok'")
+        p.locator('.aba[data-go="erros"]').click()
+        p.get_by_role("button", name="Revisar 1 vencida").click()
+        expect(p.locator("#player .enun")).to_have_text(enunciado)
+        expect(p.locator("#player").get_by_text("Revisão", exact=True)).to_be_visible()
+        self.assertEqual(p.evaluate("S.sessao.atual"), "l13022-22")
+        self.assertEqual(p.evaluate("S.est['l13022-22'].erros"), 1)
+
+    def test_j00_recortes_liberam_apenas_as_questoes_da_leitura(self):
+        p = self.page
+        p.locator('.aba[data-go="roteiro"]').click()
+        p.locator('#view [data-act="unidade"][data-id="J00"]:not([data-parte])').click()
+        ficha = p.get_by_role("dialog")
+        for parte, artigo, trecho, ids in [
+            ("regra", "15", "§ 1º", ["l13022-31"]),
+            ("aplicacao", "12", "§ 3º", ["l13022-25", "l13022-26"]),
+        ]:
+            with self.subTest(parte=parte):
+                ficha.locator(f'[data-act="unidade"][data-parte="J00.{parte}"]').click()
+                ficha.get_by_text("Ler trecho no app", exact=True).click()
+                texto = ficha.locator("details[open]")
+                expect(texto).to_contain_text("Art. " + artigo + ".")
+                expect(texto).to_contain_text(trecho)
+                if parte == "regra":
+                    expect(texto).not_to_contain_text("§ 2º")
+                ficha.get_by_role("button", name="Confirmar estudo inicial deste recorte").click()
+                ficha.get_by_role("button", name=f"Praticar este recorte ({len(ids)})").click()
+                self.assertCountEqual(p.evaluate("S.sessao.itens.map(i => i.q)"), ids)
+                p.locator('#player [data-act="sair"]').click()
+                p.locator('#view [data-act="unidade"][data-id="J00"]:not([data-parte])').click()
+        self.assertFalse(p.evaluate("emMissao(Q('l13022-22'))"))
+        self.assertFalse(p.evaluate("emMissao(Q('l13022-21'))"))
+        self.assertFalse(p.evaluate("emMissao(Q('l13022-23'))"))
+
     def test_02_03_09_parcial_extras_e_limites(self):
         p = self.page
         self.concluir("P01.leitura", "P01.inferencia", "P02.conectivos")

@@ -1094,9 +1094,10 @@ function htmlFundamento(q, compacto){
   }
   return partes.join("");
 }
-function htmlArtigo(lei, art, buscar, semRotulo){
+function htmlArtigo(lei, art, buscar, semRotulo, pararAntes){
   const a = lei.artigos.find(x => x.art === String(art)); if (!a) return "";
-  return a.texto.split("\n").map((l, i) => {
+  const texto = pararAntes ? a.texto.split("\n" + pararAntes)[0] : a.texto;
+  return texto.split("\n").map((l, i) => {
     let t = esc(l);
     // CP e CPP usam "Art. 312 - Apropriar-se": o travessão depois do número também sai junto com o rótulo
     if (i === 0) t = semRotulo ? t.replace(/^Art\. \d+(?:-[A-Z])?[ºo]?\.?\s*(?:-\s+)?/, "") : t.replace(/^(Art\. \d+(?:-[A-Z])?[ºo]?\.?)/, "<b>$1</b>");
@@ -1919,6 +1920,20 @@ const PARTES = {
     ['direitos', 'Direitos individuais nos incisos do art. 5º', 'Escolha um inciso estudado e explique sua aplicação. Anote até onde chegou.']
   ]
 };
+const LEITURAS_J00 = {
+  'J00.estrutura': {
+    art:'10', trecho:'art. 10, do caput ao parágrafo único',
+    tarefa:'Leia a frase de abertura (caput). Localize o inciso que fixa a idade mínima e o parágrafo que permite acrescentar requisitos. Indique as duas referências e diga o que cada uma estabelece.'
+  },
+  'J00.regra': {
+    art:'15', trecho:'art. 15, caput e § 1º', pararAntes:'§ 2º',
+    tarefa:'Identifique quem deve ocupar os cargos em comissão. Depois, encontre no § 1º em que situação a direção pode caber a alguém de fora da carreira e qual expressão limita o prazo.'
+  },
+  'J00.aplicacao': {
+    art:'12', trecho:'art. 12, do caput ao § 3º',
+    tarefa:'Identifique o que o Município pode criar, em que condição o Estado pode manter um órgão centralizado e a qual órgão se aplica a proibição do § 3º. Aponte a passagem que sustenta cada resposta.'
+  }
+};
 // Apenas vínculos conferidos pelo enunciado e pela resposta, na revisão indicada.
 // Itens ausentes ou alterados aguardam conferência, inclusive os de etiqueta única.
 const VINCULOS_CONFERIDOS = {
@@ -1930,6 +1945,10 @@ const VINCULOS_CONFERIDOS = {
   'port-11': [1, 'P02.referencias'],
   'port-03': [1, 'P02.conectivos'],
   'port-04': [1, 'P02.conectivos'],
+  'l13022-22': [1, 'J00.estrutura'],
+  'l13022-31': [2, 'J00.regra'],
+  'l13022-25': [1, 'J00.aplicacao'],
+  'l13022-26': [2, 'J00.aplicacao'],
   'l13022-01': [1, 'G01.funcao'],
   'l13022-03': [1, 'G01.principios'],
   'l13022-05': [2, 'G01.competencias'],
@@ -2106,19 +2125,36 @@ function renderRoteiro(){
     <details class="card sec"><summary>Reserva · 4 unidades</summary>${RESERVA_ESTUDO.map(linhaUnidade).join('')}</details>
     <div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn btn-n" data-act="exportar-roadmap">Baixar roteiro</button><button class="btn btn-s" data-act="resumo-chat">Resumo para outro chat</button></div>`;
 }
+function materialDoRecorte(u, p){
+  const leitura = LEITURAS_J00[p.id];
+  if (leitura){
+    const lei = S.c.leis['lei-13022'];
+    return `<p><b>O que ler</b><br>Lei 13.022/2014 · ${esc(leitura.trecho)}</p>
+      <p><b>Tarefa</b><br>${esc(leitura.tarefa)}</p>
+      <details class="fund"><summary>Ler trecho no app</summary>
+        ${htmlArtigo(lei, leitura.art, '', false, leitura.pararAntes)}
+        <a class="link small" href="${esc(urlSegura(lei.fonte))}" target="_blank" rel="noopener noreferrer">Conferir na fonte oficial</a>
+      </details>`;
+  }
+  const link = urlSegura(u.url);
+  return `<p><b>Onde estudar</b><br>${esc(u.fonte)}</p>${link?`<a class="btn btn-o" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Abrir fonte indicada</a>`:''}
+    <p class="small">Busca de aula · ${esc(u.busca)}</p><p><b>Recordação pelo caderno</b><br>${esc(p.verificar)}</p>`;
+}
 function abrirUnidade(id, parteId){
   const u = unidadeRoteiro(id); if (!u) return;
   const partes = partesUnidade(id), p = partes.find(p=>p.id===parteId) || proximaParte(id);
-  const r = registroParte(p.id), antigo = registroUnidade(id), link = urlSegura(u.url);
+  const r = registroParte(p.id), antigo = registroUnidade(id);
   const pratica = S.c.treino.filter(q => preparadaParaPratica(q, p.id));
   const pendentes = S.c.treino.filter(q => requisitosQuestao(q).includes(p.id) && pedeBase(q));
+  const praticaEmDestaque = id === 'J00' && estudado(p.id);
+  const botaoPratica = `<button class="btn ${praticaEmDestaque?'btn-n':'btn-s'}" data-act="treinar-parte" data-parte="${p.id}" ${pratica.length?'':'disabled'}>Praticar este recorte (${pratica.length})</button>`;
   abrirSheet(`<div class="row"><span class="label">${id} · ${esc(u.materia)}</span><button class="btn btn-s btn-sm" data-act="fechar-sheet">Fechar</button></div>
     <h2>${esc(u.titulo)}</h2><p class="small">Objetivo da unidade · ${esc(u.recorte)}</p>
+    ${praticaEmDestaque?`<div class="stack"><b>Estudo confirmado · ${esc(p.titulo)}</b>${botaoPratica}</div>`:''}
     ${u.prerequisitos.length?`<div><b>Antes ajuda saber</b><div class="stack">${u.prerequisitos.map(id=>botaoParte(proximaParte(id),id+' · '+unidadeRoteiro(id).titulo+' · '+estadoEstudo(id))).join('')}</div></div>`:''}
     <div class="stack"><b>Partes do estudo inicial</b>${partes.map(parte=>botaoParte(parte,(estudado(parte.id)?'✓ ':registroParte(parte.id)?'Em estudo · ':'')+parte.titulo,parte.id===p.id?'btn btn-n':'btn btn-s')).join('')}</div>
     <h3>Parte atual · ${esc(p.titulo)}</h3>
-    <p><b>Onde estudar</b><br>${esc(u.fonte)}</p>${link?`<a class="btn btn-o" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Abrir fonte indicada</a>`:''}
-    <p class="small">Busca de aula · ${esc(u.busca)}</p><p><b>Recordação pelo caderno</b><br>${esc(p.verificar)}</p>
+    ${materialDoRecorte(u, p)}
     ${antigo?`<section class="fund"><b>Seu registro anterior · ${esc(ESTAGIOS_ROTEIRO[antigo.estagio]||id)}</b><p>${esc(antigo.nota)}</p><p>${esc(antigo.proximo)}</p><small>Você pode confirmar abaixo cada parte já percorrida.</small></section>`:''}
     <form class="stack" id="form-estudo" data-parte="${p.id}"><b class="${estudado(p.id)?'chip chip-ok':''}">${estudado(p.id)?'✓ Estudo inicial realizado':r?'Em estudo':'Não iniciado'}</b>
     <label class="stack small">O que estudei<textarea class="nota" id="nota-estudo" maxlength="2500">${esc(r?.nota||'')}</textarea></label>
@@ -2126,7 +2162,7 @@ function abrirUnidade(id, parteId){
     <button class="btn btn-o" type="submit">Salvar ${estudado(p.id)?'anotação':'ponto de parada'}</button>
     ${estudado(p.id)?'':'<button class="btn btn-n" type="submit" value="concluir">Confirmar estudo inicial deste recorte</button>'}</form>
     ${pendentes.length?`<section class="stack"><b>Retomar a base</b>${pendentes.map(q=>`<p class="small">${esc(q.enunciado)}</p>${contatoPendente(q)?`<button class="btn btn-o" data-act="liberar-contato" data-id="${esc(q.id)}" data-parte="${p.id}" ${requisitosQuestao(q).every(estudado)?'':'disabled'}>Estudei a base · liberar esta questão</button>`:'<p class="small">Você marcou “Não consegui responder”. Retome a verificação pelo caderno.</p>'}`).join('')}</section>`:''}
-    <div class="stack"><button class="btn btn-s" data-act="treinar-parte" data-parte="${p.id}" ${pratica.length?'':'disabled'}>Praticar este recorte (${pratica.length})</button>
+    <div class="stack">${praticaEmDestaque?'':botaoPratica}
     <button class="btn btn-s" data-act="novas-questoes" data-id="${id}">Adicionar questões</button></div>`,u.titulo);
 }
 let lotePendente=null;
@@ -2282,7 +2318,9 @@ document.addEventListener('submit',ev=>{
   const concluir=ev.submitter?.value==='concluir';
   const id=(concluir?'conclusao-':'recorte-')+p.id, em=agoraISO();
   enfileirar('config/'+id,{k:'set',d:{id,em,nota:$('#nota-estudo').value.slice(0,2500),proximo:$('#proximo-estudo').value.slice(0,800)}});
-  fecharSheet();render();toast(concluir?'Estudo inicial registrado.':'Anotação salva.');
+  fecharSheet();render();
+  if(concluir && p.unidade==='J00') abrirUnidade(p.unidade,p.id);
+  toast(concluir?'Estudo inicial registrado.':'Anotação salva.');
 });
 
 /* ============ Início ============ */
