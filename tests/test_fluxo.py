@@ -124,6 +124,80 @@ class Fluxo(unittest.TestCase):
         self.assertEqual(p.evaluate("continuarEstudo().parte.unidade"), "M01")
         self.assertEqual(p.evaluate("registroUnidade('P01').nota"), "Caderno antigo")
 
+    def test_fila_celular_continua_apos_dez_sem_roteiro(self):
+        p = self.page
+        p.locator('.aba[data-go="questoes"]').click()
+        expect(p.locator('#view .kpi .v')).to_have_text(['239', '0', '0'])
+        expect(p.locator('#view .qitem')).to_have_count(10)
+        preview = p.locator('#view .qitem').evaluate_all('els => els.map(el => el.dataset.id)')
+        p.get_by_role('button', name='Iniciar treino contínuo').click()
+        self.assertEqual(p.evaluate('S.sessao.itens.map(i => i.q)'), preview)
+        self.assertGreater(len(p.evaluate('Array.from(new Set(S.sessao.itens.map(i => Q(i.q).materia)))')), 1)
+        for qid in preview:
+            self.assertEqual(p.evaluate('S.sessao.atual'), qid)
+            p.locator('#player [data-act="sel"][data-l="A"]').click()
+            p.get_by_role('button', name='Tenho certeza').click()
+            p.get_by_role('button', name='Próxima', exact=True).click()
+        segundo = p.evaluate('S.sessao.itens.map(i => i.q)')
+        self.assertEqual(len(segundo), 10)
+        self.assertTrue(set(preview).isdisjoint(segundo))
+        expect(p.locator('#player .enun')).to_be_visible()
+        expect(p.locator('#player .p-topo')).to_contain_text('229 faltam')
+        p.locator('#player [data-act="sair"]').click()
+        expect(p.locator('#view .kpi .v')).to_have_text(['229', '10', '0'])
+        self.assertFalse(p.evaluate('!!planoDoDia(hoje())'))
+
+    def test_fila_prioridades_e_importacao_sem_estudo(self):
+        p = self.page
+        p.clock.set_fixed_time('2026-12-01T15:00:00Z')
+        p.evaluate("""() => {
+          importarLoteValidado(validarLote(JSON.stringify(exemploLote('V03'))));
+          registrarTentativa('usr-meu-lote-001','A',false,true,1,'t');
+          registrarTentativa('port-03',Q('port-03').correta,true,false,1,'t');
+          registrarTentativa('port-04',Q('port-04').correta,true,true,1,'t');
+        }""")
+        p.clock.set_fixed_time('2026-12-06T15:00:00Z')
+        p.locator('.aba[data-go="questoes"]').click()
+        expect(p.locator('#view .kpi .v')).to_have_text(['237','3','2'])
+        self.assertEqual(p.evaluate('filaQuestoes(bancoAtivo()).slice(0,2).map(q=>q.id)'),
+                         ['usr-meu-lote-001','port-03'])
+        self.assertEqual(p.evaluate('filaQuestoes(bancoAtivo()).at(-1).id'), 'port-04')
+        self.assertFalse(p.evaluate("emMissao(Q('usr-meu-lote-001'))"))
+        p.locator('#f-materia').select_option('Legislação de Joinville')
+        p.locator('[data-act="qunidade"]').select_option('V03')
+        p.get_by_role('button', name='Iniciar treino contínuo').click()
+        self.assertEqual(p.evaluate('S.sessao.itens.map(i=>i.q)'), ['usr-meu-lote-001'])
+        p.locator('#player [data-act="sel"][data-l="A"]').click()
+        p.get_by_role('button', name='Tenho certeza').click()
+        p.get_by_role('button', name='Concluir', exact=True).click()
+        expect(p.get_by_text('Treino concluído')).to_be_visible()
+        p.get_by_role('button', name='Voltar ao início').click()
+        p.locator('.aba[data-go="hoje"]').click()
+        p.locator('.aba[data-go="questoes"]').click()
+        expect(p.locator('#f-materia')).to_have_value('')
+        expect(p.locator('[data-act="qunidade"]')).to_have_value('')
+        expect(p.locator('#view .qitem')).to_have_count(10)
+
+    def test_fila_recorte_futuro_e_lote_parcial(self):
+        p = self.page
+        p.evaluate("ir('questoes')")
+        p.locator('[data-act="qunidade"]').select_option('J00')
+        p.locator('#view .qitem').first.click()
+        self.assertCountEqual(p.evaluate('S.sessao.itens.map(i=>i.q)'),
+                              ['l13022-22','l13022-31','l13022-25','l13022-26'])
+        p.locator('#player [data-act="sair"]').click()
+        p.locator('#f-materia').select_option('Língua Portuguesa')
+        p.get_by_role('button', name='Iniciar treino contínuo').click()
+        p.evaluate("""() => {
+          for(let i=0; i<10; i++){
+            S.sessao.sel = PRIMEIRO_CONTATO;
+            responder(false, false);
+          }
+        }""")
+        self.assertEqual(p.evaluate('S.sessao.itens.length'), 5)
+        self.assertTrue(p.evaluate("S.sessao.itens.every(i=>Q(i.q).materia==='Língua Portuguesa')"))
+        self.assertEqual(p.evaluate('contagemBanco(bancoAtivo()).feitas'), 0)
+
     def test_j00_da_leitura_ate_a_revisao_do_mesmo_erro(self):
         p = self.page
         p.clock.set_fixed_time("2026-12-07T15:00:00Z")
