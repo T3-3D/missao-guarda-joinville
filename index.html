@@ -421,7 +421,7 @@ const S = {
   outbox:{},                          // alterações à espera de envio: caminho -> {k:"merge"|"set", d}
   meta:{dev:null, ultimoPull:null, ultimoFull:null, ultimoEnvio:null},
   db:null, sync:"carregando", conectado:false, rota:"hoje",
-  ui:{qStatus:"todas", qMateria:"", qAssunto:"", eMotivo:"todos", eAberto:null, lei:"lei-13022", leiBusca:"", prog:"mapa", leiAlvo:null},
+  ui:{qStatus:"todas", qMateria:"", qUnidade:"", qAssunto:"", eMotivo:"todos", eAberto:null, lei:"lei-13022", leiBusca:"", prog:"mapa", leiAlvo:null},
   sessao:null,
 };
 
@@ -1065,7 +1065,8 @@ function proxima(){
     } else { s.i = n; s.atual = s.itens[n].q; }
   } else {
     s.i++;
-    if (s.i >= s.itens.length) s.fim = true; else s.atual = s.itens[s.i].q;
+    if (s.i >= s.itens.length) s.fim = s.modo !== 'fila' || !proximoLote(s);
+    if (!s.fim) s.atual = s.itens[s.i].q;
   }
   s.sel = null; s.fase = "pergunta"; s.t0 = Date.now(); s.ult = null;
   renderPlayer();
@@ -1130,6 +1131,11 @@ function htmlCorrecao(q, u){
   else if (e?.contestada) agenda='Questão contestada. A revisão aguarda conferência.';
   else if (q.extra && !q.em_missoes) agenda='A participação desta questão em missões e revisões automáticas está desligada.';
   else if (emMissao(q)) agenda=`Volta para revisão ${quandoVolta(e.proxima)} (${fmtDia(e.proxima)}).`;
+  if (S.sessao?.modo === 'fila' && !e?.contestada){
+    if (u.contato) agenda = 'Primeiro contato registrado. A questão continua entre as que faltam.';
+    else if (!u.ok || !u.c) agenda = `Prioridade na fila de Questões a partir de ${fmtDia(e.proxima)}.`;
+    else agenda = 'Acerto registrado. A fila prioriza as questões que faltam.';
+  }
   const comentarios=LETRAS.filter(l=>q.comentarios?.[l]);
   const fundamento=htmlFundamento(q);
   return `<div class="fb ${u.contato||semResposta?'fb-ns':u.ok?'fb-ok':'fb-bad'}"><h3>${titulo}</h3>
@@ -1146,7 +1152,12 @@ function renderPlayer(manterScroll){
   const total = s.itens.length;
   const feitos = s.modo === "missao" ? s.itens.filter(x => x.feito).length : Math.min(s.i + (s.fase === "resposta" ? 1 : 0), total);
   const posicao = s.fim ? total : Math.min(feitos + (s.fase === "pergunta" ? 1 : 0), total);
-  const topo = `<div class="p-topo"><div class="p-topo-in"><div class="row"><div><div class="label" style="color:var(--on-navy-2)">${esc(s.titulo)}</div><div class="num" style="font-weight:700;font-size:1.1rem">${posicao} de ${total}</div></div><button class="btn btn-s btn-sm" data-act="sair">${s.fim ? "Fechar" : "Sair e salvar"}</button></div><div class="p-prog"><span style="width:${pct(feitos,total)}%"></span></div></div></div>`;
+  let titulo = s.titulo;
+  if (s.modo === 'fila'){
+    const {faltam, feitas, revisar} = contagemBanco(bancoAtivo());
+    titulo = `${faltam} faltam · ${feitas} feitas · ${revisar} para revisar`;
+  }
+  const topo = `<div class="p-topo"><div class="p-topo-in"><div class="row"><div><div class="label" style="color:var(--on-navy-2)">${esc(titulo)}</div><div class="num" style="font-weight:700;font-size:1.1rem">${posicao} de ${total}</div></div><button class="btn btn-s btn-sm" data-act="sair">${s.fim ? "Fechar" : "Sair e salvar"}</button></div><div class="p-prog"><span style="width:${pct(feitos,total)}%"></span></div></div></div>`;
   if (s.fim){ P.innerHTML = topo + htmlFim(); return; }
   const q = Q(s.atual); const item = s.itens[s.i] || {rev:false};
   if (!q){ proxima(); return; }
@@ -1174,7 +1185,8 @@ function renderPlayer(manterScroll){
     <div class="alts">${alts}${semAlternativa}</div>
     ${fb}
   </div></div>`;
-  const ultima = s.modo === "missao" ? s.itens.every(x => x.feito) : s.i + 1 >= total;
+  let ultima = s.modo === "missao" ? s.itens.every(x => x.feito) : s.i + 1 >= total;
+  if (s.modo === 'fila' && ultima && respondida) ultima = !loteQuestoes(new Set(s.res.map(r => r.q))).length;
   const pe = respondida
     ? `<div class="p-pe"><div class="p-pe-in um"><button class="btn btn-p btn-full" data-act="proxima">${ultima ? "Concluir" : "Próxima"}</button></div></div>`
     : s.sel === PRIMEIRO_CONTATO
@@ -1300,38 +1312,126 @@ function renderHoje(){
     </div></details></section>`;
 }
 
-function filtrarQuestoes(){
+function pertenceAUnidade(q, unidade){
+  if (q.extra) return q.unidade === unidade.id;
+  const partes = requisitosQuestao(q);
+  if (partes.length) return partes.some(id => recortes.get(id)?.unidade === unidade.id);
+  return unidade.assuntos.includes(q.assunto);
+}
+function bancoAtivo(){
+  return S.c.treino.filter(q => !S.est[q.id]?.contestada);
+}
+function filtrarQuestoes(banco){
   const u = S.ui;
-  return S.c.treino.filter(q => {
-    if (u.qMateria && blocoDe(q.materia) !== u.qMateria) return false;
-    if (u.qAssunto && q.assunto !== u.qAssunto) return false;
-    const st = situacao(q.id);
-    if (u.qStatus === "nova") return st === "nova";
-    if (u.qStatus !== "todas" && st !== u.qStatus) return false;
-    return true;
-  });
+  const unidade = unidadeRoteiro(u.qUnidade);
+  return banco.filter(q => (!u.qMateria || q.materia === u.qMateria)
+    && (!unidade || pertenceAUnidade(q, unidade))
+    && (!u.qAssunto || q.assunto === u.qAssunto));
+}
+function revisaoPrioritaria(q, dia){
+  const e = S.est[q.id];
+  const ultima = e?.tent.at(-1);
+  return !!(ultima && (!ultima.ok || !ultima.c) && e.proxima && e.proxima <= dia);
+}
+function contagemBanco(banco){
+  const dia = hoje();
+  const feitas = banco.filter(q => S.est[q.id]?.tent.length).length;
+  const revisar = banco.filter(q => revisaoPrioritaria(q, dia)).length;
+  return {feitas, faltam:banco.length - feitas, revisar};
+}
+// Distribui as vagas entre matérias. Um recorte estudado nunca é pré-requisito aqui.
+function misturarIneditas(questoes, dia){
+  const atual = unidadeRoteiro(continuarEstudo()?.parte.unidade);
+  const grupos = new Map();
+  for (const q of questoes){
+    const municipal = q.materia === 'Legislação de Joinville';
+    const bloco = blocoDe(q.materia);
+    const chave = municipal ? 'municipal' : bloco;
+    const peso = municipal ? 3 : ['leg','dir'].includes(bloco) ? 2 : 1;
+    if (!grupos.has(chave)) grupos.set(chave, {peso, itens:[]});
+    const bonus = atual && pertenceAUnidade(q, atual) ? 2 : 1;
+    grupos.get(chave).itens.push({q, bonus, sorteio:hash(q.id + dia)});
+  }
+  const ordem = [];
+  for (const grupo of grupos.values()){
+    grupo.itens.sort((a,b) => b.bonus - a.bonus || a.sorteio - b.sorteio);
+    let posicao = 0;
+    for (const item of grupo.itens){
+      posicao += 1 / (grupo.peso * item.bonus);
+      ordem.push({...item, posicao});
+    }
+  }
+  return ordem.sort((a,b) => a.posicao - b.posicao || a.sorteio - b.sorteio).map(item => item.q);
+}
+function filaQuestoes(base, usadas = new Set()){
+  const dia = hoje();
+  const vencidas = [], novas = [], vistas = [], feitas = [];
+  for (const q of base){
+    if (usadas.has(q.id)) continue;
+    if (S.ui.qStatus !== 'todas' && situacao(q.id) !== S.ui.qStatus) continue;
+    if (revisaoPrioritaria(q, dia)) vencidas.push(q);
+    else if (situacao(q.id) === 'vista') vistas.push(q);
+    else if (!S.est[q.id]?.tent.length) novas.push(q);
+    else feitas.push(q);
+  }
+  const porData = (a,b) => S.est[a.id].proxima.localeCompare(S.est[b.id].proxima)
+    || S.est[a.id].tent.at(-1).d.localeCompare(S.est[b.id].tent.at(-1).d);
+  return [...vencidas.sort(porData), ...misturarIneditas(novas, dia), ...misturarIneditas(vistas, dia), ...feitas.sort(porData)];
+}
+function loteQuestoes(usadas, primeira){
+  const fila = filaQuestoes(filtrarQuestoes(bancoAtivo()), usadas);
+  if (primeira){
+    const indice = fila.findIndex(q => q.id === primeira);
+    if (indice > 0) fila.unshift(...fila.splice(indice, 1));
+  }
+  return fila.slice(0, 10).map(q => q.id);
+}
+function iniciarFila(primeira){
+  const ids = loteQuestoes(new Set(), primeira);
+  if (ids.length) abrirSessao({modo:'fila', titulo:'Questões', ids});
+}
+function proximoLote(s){
+  const ids = loteQuestoes(new Set(s.res.map(r => r.q)));
+  if (!ids.length) return false;
+  s.itens = ids.map(q => ({q, rev:!!S.est[q]?.tent.length}));
+  s.i = 0;
+  return true;
 }
 function renderQuestoes(){
   const u = S.ui;
-  const lista = filtrarQuestoes();
-  const feitas = S.c.treino.filter(q => S.est[q.id] && S.est[q.id].tent.length).length;
-  const blocosCom = Object.keys(CFG.blocos).filter(b => S.c.treino.some(q => blocoDe(q.materia) === b));
-  const assuntosCom = [...new Set(S.c.treino.filter(q => !u.qMateria || blocoDe(q.materia) === u.qMateria).map(q => q.assunto))];
+  const banco = bancoAtivo();
+  const {feitas, faltam, revisar} = contagemBanco(banco);
+  const materias = [...new Set(banco.map(q => q.materia))].sort();
+  const porMateria = banco.filter(q => !u.qMateria || q.materia === u.qMateria);
+  const unidades = ROADMAP.unidades.filter(unidade => porMateria.some(q => pertenceAUnidade(q, unidade)));
+  if (!unidades.some(unidade => unidade.id === u.qUnidade)) u.qUnidade = '';
+  const unidade = unidadeRoteiro(u.qUnidade);
+  const assuntos = [...new Set(porMateria.filter(q => !unidade || pertenceAUnidade(q, unidade)).map(q => q.assunto))];
+  if (!assuntos.includes(u.qAssunto)) u.qAssunto = '';
+  const base = filtrarQuestoes(banco);
+  const lista = filaQuestoes(base);
   const sts = [["todas","Todas"],["nova","Não feitas"],["vista","Resposta já vista"],["errada","Erradas"],["duvida","Na dúvida"],["acertada","Acertadas"],["dominada","Revisão longa"]];
-  const cont = st => S.c.treino.filter(q => (!u.qMateria || blocoDe(q.materia) === u.qMateria) && (!u.qAssunto || q.assunto === u.qAssunto) && (st === "todas" || situacao(q.id) === st)).length;
+  const cont = st => st === 'todas' ? base.length : base.filter(q => situacao(q.id) === st).length;
   return `
-  ${htmlQuestoesProprias()}
-  <div class="sec-h"><h2 style="font-size:1.7rem">Banco de questões</h2><span class="small muted num">${feitas} de ${S.c.treino.length} feitas</span></div>
-  <div class="filtros" role="group" aria-label="Situação">${sts.map(([k,t]) => `<button class="fchip" data-act="qst" data-v="${k}" aria-pressed="${u.qStatus === k}">${t} <span class="num">${cont(k)}</span></button>`).join("")}</div>
-  <div class="row" style="flex-wrap:nowrap">
-    <select class="sel" id="f-materia" data-act="qmat" aria-label="Matéria"><option value="">Todas as matérias</option>${blocosCom.map(b => `<option value="${b}" ${u.qMateria === b ? "selected" : ""}>${esc(CFG.blocos[b].nome)}</option>`).join("")}</select>
-    <select class="sel" id="f-assunto" data-act="qass" aria-label="Assunto"><option value="">Todos os assuntos</option>${assuntosCom.map(a => `<option value="${esc(a)}" ${u.qAssunto === a ? "selected" : ""}>${esc(nomeAssunto(a))}</option>`).join("")}</select>
+  <div class="sec-h"><h2>Banco de questões</h2><span class="small muted num">${banco.length} no banco</span></div>
+  <div class="card"><div class="kpis">
+    <div class="kpi"><span class="v">${faltam}</span><span class="k">Faltam</span></div>
+    <div class="kpi"><span class="v">${feitas}</span><span class="k">Feitas</span></div>
+    <div class="kpi"><span class="v">${revisar}</span><span class="k">Revisar hoje</span></div>
+  </div></div>
+  <button class="btn btn-n btn-full" data-act="treinar-filtro" ${lista.length ? "" : "disabled"}>Iniciar treino contínuo</button>
+  <div class="stack">
+    <select class="sel" id="f-materia" data-act="qmat" aria-label="Matéria"><option value="">Todas as matérias</option>${materias.map(m => `<option value="${esc(m)}" ${u.qMateria === m ? "selected" : ""}>${esc(m)}</option>`).join('')}</select>
+    <select class="sel" data-act="qunidade" aria-label="Unidade"><option value="">Todas as unidades</option>${unidades.map(item => `<option value="${item.id}" ${u.qUnidade === item.id ? "selected" : ""}>${item.id} · ${esc(item.titulo)}</option>`).join('')}</select>
+    <select class="sel" id="f-assunto" data-act="qass" aria-label="Assunto"><option value="">Todos os assuntos</option>${assuntos.map(a => `<option value="${esc(a)}" ${u.qAssunto === a ? "selected" : ""}>${esc(nomeAssunto(a))}</option>`).join('')}</select>
   </div>
-  <button class="btn btn-n btn-full" data-act="treinar-filtro" ${lista.length ? "" : "disabled"}>Treinar ${Math.min(10, lista.length)} ${lista.length === 1 ? "questão" : "questões"} deste filtro</button>
-  <section class="card" style="padding-block:4px">${lista.length ? lista.map(q => {
+  <div class="filtros" role="group" aria-label="Situação">${sts.map(([k,t]) => `<button class="fchip" data-act="qst" data-v="${k}" aria-pressed="${u.qStatus === k}">${t} <span class="num">${cont(k)}</span></button>`).join("")}</div>
+  <h3>Próximo lote · ${Math.min(10, lista.length)} de ${lista.length}</h3>
+  <section class="card" style="padding-block:4px">${lista.length ? lista.slice(0, 10).map(q => {
     const st = situacao(q.id);
     return `<button class="qitem" data-act="abrir-q" data-id="${esc(q.id)}"><span class="qdot" data-s="${st}" aria-hidden="true"></span><span class="grow"><span class="qmeta">${esc(nomeBloco(q.materia))} · ${esc(SIT_NOME[st])}</span><span class="qtxt">${esc(q.enunciado)}</span></span></button>`;
-  }).join("") : `<div class="vazio" style="margin:12px 0">Nenhuma questão com esse filtro.</div>`}</section>`;
+  }).join("") : `<div class="vazio" style="margin:12px 0">Nenhuma questão com esse filtro.</div>`}</section>
+  ${htmlQuestoesProprias()}`;
 }
 
 function renderErros(){
@@ -1736,7 +1836,12 @@ function ouvirErros(){
 }
 
 /* ============ Eventos ============ */
-function ir(rota){ S.rota = rota; if (location.hash !== "#" + rota) history.replaceState(null, "", "#" + rota); render(); window.scrollTo(0, 0); }
+function limparFiltrosQuestoes(){
+  Object.assign(S.ui, {qMateria:'', qUnidade:'', qAssunto:'', qStatus:'todas'});
+}
+function ir(rota){
+  if (rota === 'questoes') limparFiltrosQuestoes();
+  S.rota = rota; if (location.hash !== "#" + rota) history.replaceState(null, "", "#" + rota); render(); window.scrollTo(0, 0); }
 document.addEventListener("click", ev => {
   const el = ev.target.closest("[data-act],[data-go]"); if (!el) return;
   if (el.dataset.go){ ir(el.dataset.go); return; }
@@ -1763,8 +1868,8 @@ document.addEventListener("click", ev => {
       if (box && lei){ if (box.hidden){ box.innerHTML = htmlArtigo(lei, el.dataset.art); box.hidden = false; el.textContent = "Esconder o artigo"; } else { box.hidden = true; el.textContent = "Ver o artigo inteiro"; } }
       break; }
     case "qst": S.ui.qStatus = el.dataset.v; render(); break;
-    case "treinar-filtro": { const ids = idsTreino(filtrarQuestoes()); if (ids.length) abrirSessao({modo:"treino", titulo:"Treino livre", ids}); break; }
-    case "abrir-q": abrirSessao({modo:"treino", titulo:"Questão avulsa", ids:[el.dataset.id]}); break;
+    case "treinar-filtro": iniciarFila(); break;
+    case "abrir-q": iniciarFila(el.dataset.id); break;
     case "emot": S.ui.eMotivo = el.dataset.v; render(); break;
     case "eabrir": S.ui.eAberto = S.ui.eAberto === el.dataset.id ? null : el.dataset.id; render(); break;
     case "emotivo": { const e = S.est[el.dataset.id]; if (e){ definirMotivo(e.qid, e.motivo === el.dataset.m ? null : el.dataset.m); render(); } break; }
@@ -1817,7 +1922,8 @@ document.addEventListener("toggle", ev => {
 }, true);
 document.addEventListener("change", ev => {
   const el = ev.target;
-  if (el.dataset.act === "qmat"){ S.ui.qMateria = el.value; S.ui.qAssunto = ""; render(); }
+  if (el.dataset.act === "qmat"){ S.ui.qMateria = el.value; S.ui.qUnidade = ""; S.ui.qAssunto = ""; render(); }
+  if (el.dataset.act === "qunidade"){ S.ui.qUnidade = el.value; S.ui.qAssunto = ""; render(); }
   if (el.dataset.act === "qass"){ S.ui.qAssunto = el.value; render(); }
   if (el.dataset.act === "vel"){ S.ui.vel = el.value; try { localStorage.setItem(LS.vel, el.value); } catch(e){} }
   if (el.id === "arquivo-import" && el.files && el.files[0]){ importarArquivo(el.files[0]); el.value = ""; }
@@ -1838,7 +1944,10 @@ document.addEventListener("submit", ev => {
   enfileirar("taf/" + id, {k:"set", d:{id, prova, valor, data, apagado:false}});
   render(); toast("Marca salva.");
 });
-window.addEventListener("hashchange", () => { const r = location.hash.slice(1); if (["hoje","roteiro","questoes","erros","lei","progresso"].includes(r) && r !== S.rota){ S.rota = r; render(); } });
+window.addEventListener("hashchange", () => { const r = location.hash.slice(1); if (["hoje","roteiro","questoes","erros","lei","progresso"].includes(r) && r !== S.rota){
+  if (r === 'questoes') limparFiltrosQuestoes();
+  S.rota = r; render();
+} });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   if (!S.sessao) render();
@@ -2245,7 +2354,7 @@ function gestaoQuestaoExtra(q){
 function htmlQuestoesProprias(){
   const qs=S.c.q.filter(q=>q.extra);
   return `<section class="card sec"><div class="sec-h"><span class="label">Questões importadas</span><button class="btn btn-n btn-sm" data-act="novas-questoes">Adicionar questões</button></div>
-    <p class="small muted">Para praticar uma importada nas missões, confira os recortes exigidos e habilite a questão. O roteiro guarda quais partes você já estudou.</p>
+    <p class="small muted">As importadas ativas já entram na fila. Para usá-las também nas missões, confira os recortes e habilite a participação.</p>
     ${qs.length?`<details><summary>Gerenciar ${plural(qs.length,'questão adicionada','questões adicionadas')}</summary>${qs.map(gestaoQuestaoExtra).join('')}</details>`:''}</section>`;
 }
 function textoResumoChat(){
